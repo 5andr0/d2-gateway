@@ -1,0 +1,5 @@
+/target/
+*.redb
+*.d2s
+.env
+.workspace/

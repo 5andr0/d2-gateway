@@ -1,0 +1,1129 @@
+//! One MCP connection keeps its ticket's account across character selection and
+//! game returns. Only character logon can establish a selection.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::{Arc, Mutex, MutexGuard, Weak},
+};
+
+use d2_bnet::{
+    mcp_client::{self as mc, McpClient as Client},
+    mcp_server::{self as ms, McpServer as Server, result},
+};
+
+use super::{bncs, games, lock_games, roster};
+use crate::realm::store::Store;
+
+pub(super) struct Session<'a> {
+    profile: roster::Profile<'a>,
+    lobby: Option<Lobby>,
+}
+
+struct Lobby {
+    account: Arc<str>,
+    listed: bool,
+    terror: TerrorState,
+    selection: Option<Selection>,
+}
+
+#[derive(Default)]
+struct TerrorState {
+    listed_names: Option<BTreeSet<String>>,
+    confirmed: BTreeMap<String, (u64, u8)>,
+    // Never evict a nonce and make a delayed CREATE actionable again.
+    creates: BTreeSet<u32>,
+}
+
+fn terror_mask(banks: Option<[bool; 3]>) -> u8 {
+    let [normal, nightmare, hell] = banks.unwrap_or_default();
+    u8::from(normal) | (u8::from(nightmare) << 1) | (u8::from(hell) << 2)
+}
+
+impl TerrorState {
+    fn invalidate(&mut self) {
+        self.listed_names = None;
+        self.confirmed.clear();
+    }
+
+    fn list(&mut self, list: &ms::CharList2) {
+        self.invalidate();
+        if list.characters.len() <= 64 && list.characters.len() as u32 == list.total {
+            let names: BTreeSet<_> = list
+                .characters
+                .iter()
+                .map(|row| row.name.to_ascii_lowercase())
+                .collect();
+            if names.len() == list.characters.len() {
+                self.listed_names = Some(names);
+            }
+        }
+    }
+
+    fn confirm(
+        &mut self,
+        rows: impl IntoIterator<Item = (String, u64, u8)>,
+    ) -> Option<Vec<ms::TerrorCharacter>> {
+        self.confirmed.clear();
+        let mut missing = self.listed_names.clone()?;
+        let mut confirmed = BTreeMap::new();
+        let mut characters = Vec::new();
+        for (name, revision, mask) in rows {
+            if !missing.remove(&name.to_ascii_lowercase()) {
+                return None;
+            }
+            confirmed.insert(name.clone(), (revision, mask));
+            characters.push(ms::TerrorCharacter { name, mask });
+        }
+        if !missing.is_empty() {
+            return None;
+        }
+        self.confirmed = confirmed;
+        Some(characters)
+    }
+
+    fn reserve(&mut self, nonce: u32) -> bool {
+        // Bound memory per connection. Reconnect after exhaustion.
+        self.creates.len() < 4096 && self.creates.insert(nonce)
+    }
+
+    fn matches(&self, hero: &games::Selected) -> bool {
+        self.confirmed.get(&hero.name) == Some(&(hero.revision, terror_mask(hero.terror)))
+    }
+}
+
+struct Selection {
+    name: String,
+    revision: u64,
+    handoff: Option<Arc<()>>,
+}
+
+// One gateway owns the lobby. A long game can commit several checkpoints
+// between MCP requests. Remember which handoff may span those revisions, and
+// revoke it when any connection replaces the name. The session owns the token,
+// so dropped sockets leave no live grants. Access is serialized with Games.
+type Handoffs = BTreeMap<String, Weak<()>>;
+static HANDOFFS: Mutex<Handoffs> = Mutex::new(BTreeMap::new());
+
+fn handoffs() -> io::Result<MutexGuard<'static, Handoffs>> {
+    HANDOFFS
+        .lock()
+        .map_err(|_| io::Error::other("gateway handoffs unavailable"))
+}
+
+impl Selection {
+    fn joined(&mut self) -> io::Result<()> {
+        let token = Arc::new(());
+        let mut active = handoffs()?;
+        active.retain(|_, entry| entry.strong_count() != 0);
+        active.insert(self.name.to_ascii_lowercase(), Arc::downgrade(&token));
+        self.handoff = Some(token);
+        Ok(())
+    }
+
+    fn accepts(&self, revision: u64) -> io::Result<bool> {
+        match revision.checked_sub(self.revision) {
+            None => Ok(false),
+            // One write cannot include both a deletion and a recreation.
+            Some(0..=1) => Ok(true),
+            Some(_) => {
+                let Some(token) = &self.handoff else {
+                    return Ok(false);
+                };
+                Ok(handoffs()?
+                    .get(&self.name.to_ascii_lowercase())
+                    .is_some_and(|entry| entry.ptr_eq(&Arc::downgrade(token))))
+            }
+        }
+    }
+}
+
+impl<'a> Session<'a> {
+    pub(super) fn new(profile: roster::Profile<'a>) -> Self {
+        Self {
+            profile,
+            lobby: None,
+        }
+    }
+
+    pub(super) fn handle(
+        &mut self,
+        message: Client,
+        store: &mut Store,
+        tickets: &bncs::Tickets,
+        games: &Mutex<games::Games>,
+    ) -> io::Result<Vec<Server>> {
+        if let Client::Startup(request) = message {
+            // A second startup cannot switch the connection to another account
+            // or leave a previous selection usable after a failed handoff.
+            let result = if self.lobby.take().is_none()
+                && let Some(account) = tickets.consume(&request)
+            {
+                self.lobby = Some(Lobby {
+                    account,
+                    listed: false,
+                    terror: TerrorState::default(),
+                    selection: None,
+                });
+                result::OK
+            } else {
+                result::STARTUP_REALM_UNAVAILABLE
+            };
+            return Ok(vec![ms::Startup { result }.into()]);
+        }
+
+        let lobby = self.lobby.as_mut().ok_or_else(invalid_request)?;
+        let profile = self.profile;
+        let account = &lobby.account;
+        let reply: Server = match message {
+            Client::Motd(_) => ms::Motd {
+                unknown: 0,
+                text: "Welcome to the local realm.".into(),
+            }
+            .into(),
+            Client::CharList(request) => profile.list(store, account, &request)?.into(),
+            Client::CharList2(request) => {
+                let list = profile.list2(store, account, &request)?;
+                lobby.listed = true;
+                if matches!(profile, roster::Profile::Native34 { .. }) {
+                    lobby.terror.list(&list);
+                }
+                list.into()
+            }
+            Client::TerrorZones(request) => {
+                if !matches!(profile, roster::Profile::Native34 { .. }) {
+                    return Ok(Vec::new());
+                }
+                let mut games = lock_games(games)?;
+                Server::TerrorZones(lobby.terror_request(request, store, &mut games, profile)?)
+            }
+            Client::CharacterActs(request)
+                if lobby.listed && request.version == mc::CHARACTER_ACTS_VERSION =>
+            {
+                // Changes since the list are possible. Report current records by
+                // name, never infer an act from the character's progression.
+                let characters = profile
+                    .entries(store, account)?
+                    .into_iter()
+                    .map(|hero| ms::CharacterAct {
+                        name: hero.name,
+                        act: hero.act,
+                    })
+                    .collect();
+                ms::CharacterActs {
+                    version: request.version,
+                    nonce: request.nonce,
+                    characters,
+                }
+                .into()
+            }
+            Client::CharCreate(request) => {
+                let mut games = lock_games(games)?;
+                let created = if games.name_busy(&request.name)? {
+                    ms::CharCreate {
+                        result: result::CHAR_EXISTS,
+                    }
+                } else {
+                    profile.create(store, account, &request)?
+                };
+                if created.result == result::OK {
+                    lobby.terror.invalidate();
+                    handoffs()?.remove(&request.name.to_ascii_lowercase());
+                }
+                created.into()
+            }
+            Client::CharDelete(request) => {
+                let mut games = lock_games(games)?;
+                let deleted = if games.name_busy(&request.name)? {
+                    ms::CharDelete {
+                        request_id: request.request_id,
+                        result: result::CHAR_DELETE_NOT_FOUND,
+                    }
+                } else {
+                    profile.delete(store, account, &request)?
+                };
+                if deleted.result == result::OK {
+                    lobby.terror.invalidate();
+                    handoffs()?.remove(&request.name.to_ascii_lowercase());
+                    if lobby
+                        .selection
+                        .as_ref()
+                        .is_some_and(|s| s.name.eq_ignore_ascii_case(&request.name))
+                    {
+                        lobby.selection = None;
+                    }
+                }
+                deleted.into()
+            }
+            Client::CharLogon(request) => {
+                lobby.selection = None;
+                let (reply, hero) = profile.logon(store, account, &request)?;
+                lobby.selection = hero.map(|hero| Selection {
+                    name: hero.name,
+                    revision: hero.revision,
+                    handoff: None,
+                });
+                reply.into()
+            }
+            Client::GameList(_)
+            | Client::GameInfo(_)
+            | Client::CreateGame(_)
+            | Client::JoinGame(_) => {
+                // Serialize roster mutations with the ownership check and the
+                // backend request, including requests from other connections.
+                let mut games = lock_games(games)?;
+                return lobby.game(message, store, &mut games, profile);
+            }
+            Client::CharUpgrade(_) => ms::CharUpgrade {
+                result: result::CHAR_NOT_FOUND,
+            }
+            .into(),
+            Client::RequestLadderData(request) => ms::LadderChunk {
+                ladder_type: request.ladder_type,
+                ..Default::default()
+            }
+            .into(),
+            Client::CancelGameCreate(_) | Client::CharRank(_) | Client::Other { .. } => {
+                return Ok(Vec::new());
+            }
+            _ => return Err(invalid_request()),
+        };
+        Ok(vec![reply])
+    }
+}
+
+impl Lobby {
+    fn terror_request(
+        &mut self,
+        request: mc::TerrorZones,
+        store: &mut Store,
+        games: &mut games::Games,
+        profile: roster::Profile<'_>,
+    ) -> io::Result<ms::TerrorZones> {
+        Ok(match request {
+            mc::TerrorZones::Eligibility { nonce } => {
+                self.terror.confirmed.clear();
+                let rows = if self.terror.listed_names.is_some() {
+                    let roster = profile.entries(store, &self.account)?;
+                    self.terror.confirm(roster.into_iter().map(|hero| {
+                        let mask = terror_mask(hero.native_terror_difficulties());
+                        (hero.name, hero.revision, mask)
+                    }))
+                } else {
+                    None
+                };
+                ms::TerrorZones::Eligibility {
+                    nonce,
+                    result: if rows.is_some() {
+                        result::OK
+                    } else {
+                        result::LOGON_FAILED
+                    },
+                    characters: rows.unwrap_or_default(),
+                }
+            }
+            mc::TerrorZones::Create {
+                nonce,
+                enabled,
+                game,
+            } => {
+                let refused = |result| ms::CreateGame {
+                    request_id: game.request_id,
+                    result,
+                    ..Default::default()
+                };
+                // Consume before refresh, including failed attempts. A replay after
+                // selection, roster refresh or an ambiguous backend timeout must fail.
+                let game = if self.terror.reserve(nonce) && !self.terror.confirmed.is_empty() {
+                    match self.refresh(store, profile)? {
+                        Ok(hero) if self.terror.matches(&hero) => {
+                            games.create_with_choice(&hero, &game, Some(enabled))
+                        }
+                        Ok(_) => refused(result::LOGON_FAILED),
+                        Err(error) => refused(error),
+                    }
+                } else {
+                    refused(result::LOGON_FAILED)
+                };
+                ms::TerrorZones::Create { nonce, game }
+            }
+        })
+    }
+
+    fn refresh(
+        &mut self,
+        store: &mut Store,
+        profile: roster::Profile<'_>,
+    ) -> io::Result<Result<games::Selected, u32>> {
+        let Some(mut selection) = self.selection.take() else {
+            return Ok(Err(result::LOGON_FAILED));
+        };
+        let request = mc::CharLogon {
+            name: selection.name.clone(),
+        };
+        let (reply, hero) = profile.logon(store, &self.account, &request)?;
+        let Some(hero) = hero else {
+            return Ok(Err(reply.result));
+        };
+        if hero.name != selection.name || !selection.accepts(hero.revision)? {
+            return Ok(Err(result::CHAR_NOT_FOUND));
+        }
+        selection.revision = hero.revision;
+        self.selection = Some(selection);
+        Ok(Ok(games::Selected {
+            account: self.account.to_string(),
+            revision: hero.revision,
+            terror: hero.native_terror_difficulties(),
+            name: hero.name,
+            level: hero.level,
+            flags: hero.flags,
+            max_difficulty: hero.max_difficulty,
+        }))
+    }
+
+    fn game(
+        &mut self,
+        message: Client,
+        store: &mut Store,
+        games: &mut games::Games,
+        profile: roster::Profile<'_>,
+    ) -> io::Result<Vec<Server>> {
+        let selected = self.refresh(store, profile)?;
+        let reply: Server = match message {
+            Client::GameList(request) => {
+                let list = match selected {
+                    Ok(hero) => games.list(&hero, &request),
+                    Err(_) => vec![ms::GameList {
+                        request_id: request.request_id,
+                        status: ms::GAME_LIST_END,
+                        ..Default::default()
+                    }],
+                };
+                return Ok(list.into_iter().map(Server::from).collect());
+            }
+            Client::GameInfo(request) => match selected {
+                Ok(hero) => games.info(&hero, &request),
+                Err(_) => ms::GameInfo {
+                    request_id: request.request_id,
+                    status: ms::GAME_INFO_NONE,
+                    padding: vec![0; 8],
+                    ..Default::default()
+                },
+            }
+            .into(),
+            Client::CreateGame(request) => match selected {
+                Ok(hero) => games.create(&hero, &request),
+                Err(result) => ms::CreateGame {
+                    request_id: request.request_id,
+                    result,
+                    ..Default::default()
+                },
+            }
+            .into(),
+            Client::JoinGame(request) => match selected {
+                Ok(hero) => {
+                    let reply = games.join(&hero, &request);
+                    if reply.result == result::OK {
+                        self.selection
+                            .as_mut()
+                            .expect("refreshed selection")
+                            .joined()?;
+                    }
+                    reply
+                }
+                Err(result) => ms::JoinGame {
+                    request_id: request.request_id,
+                    result,
+                    ..Default::default()
+                },
+            }
+            .into(),
+            _ => return Err(invalid_request()),
+        };
+        Ok(vec![reply])
+    }
+}
+
+fn invalid_request() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "unexpected MCP request")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realm::store::SaveOutcome;
+    use d2_save::{
+        save_header::checksum,
+        save_sections::{SKILL_COUNT, initialize_empty_v96_save},
+    };
+    use std::net::SocketAddr;
+
+    struct Peer {
+        session: Session<'static>,
+        store: Store,
+        tickets: bncs::Tickets,
+        games: Mutex<games::Games>,
+    }
+
+    impl Peer {
+        fn new(address: SocketAddr) -> Self {
+            Self {
+                session: Session::new(roster::Profile::Legacy),
+                store: Store::new(address),
+                tickets: bncs::Tickets::default(),
+                games: Mutex::new(games::Games::new(address, 4000)),
+            }
+        }
+
+        fn signed_in(&mut self, account: &str) {
+            self.session.lobby = Some(Lobby {
+                account: account.into(),
+                listed: false,
+                terror: TerrorState::default(),
+                selection: None,
+            });
+        }
+
+        fn send(&mut self, message: impl Into<Client>) -> io::Result<Vec<Server>> {
+            self.session
+                .handle(message.into(), &mut self.store, &self.tickets, &self.games)
+        }
+
+        fn one(&mut self, message: impl Into<Client>) -> Server {
+            let [reply]: [Server; 1] = self.send(message).unwrap().try_into().unwrap();
+            reply
+        }
+    }
+
+    fn acts(nonce: u32) -> mc::CharacterActs {
+        mc::CharacterActs {
+            version: mc::CHARACTER_ACTS_VERSION,
+            nonce,
+        }
+    }
+
+    fn single_act(name: &str, nonce: u32, act: Option<u8>) -> Server {
+        Server::CharacterActs(ms::CharacterActs {
+            version: mc::CHARACTER_ACTS_VERSION,
+            nonce,
+            characters: vec![ms::CharacterAct {
+                name: name.into(),
+                act,
+            }],
+        })
+    }
+
+    fn eligibility(nonce: u32) -> Client {
+        Client::TerrorZones(mc::TerrorZones::Eligibility { nonce })
+    }
+
+    fn terror_create(nonce: u32, enabled: bool) -> Client {
+        Client::TerrorZones(mc::TerrorZones::Create {
+            nonce,
+            enabled,
+            game: mc::CreateGame {
+                request_id: 731,
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn terror_legacy_ignores_both_operations_even_after_listing() {
+        let mut peer = Peer::new(([127, 0, 0, 1], 0).into());
+        peer.signed_in("Owner");
+        peer.session.lobby.as_mut().unwrap().listed = true;
+        for message in [
+            eligibility(1),
+            terror_create(2, false),
+            terror_create(3, true),
+        ] {
+            assert!(peer.send(message).unwrap().is_empty());
+        }
+        assert!(
+            peer.session
+                .lobby
+                .as_ref()
+                .unwrap()
+                .terror
+                .creates
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn terror_native_requires_complete_list_and_selection_and_echoes_failures() {
+        use crate::native::Namespace;
+        let service = crate::native::test_service_for(Namespace::Native34);
+        let mut peer = Peer::new(service.address());
+        peer.store = Store::for_namespace(service.address(), Namespace::Native34);
+        peer.games = Mutex::new(games::Games::for_namespace(
+            service.address(),
+            4000,
+            Namespace::Native34,
+        ));
+        peer.session.profile = roster::Profile::Native34 {
+            inspect: &|_| None,
+            starter: None,
+            encode_d2r: None,
+        };
+        assert!(peer.send(eligibility(1)).is_err());
+        peer.signed_in("Owner");
+        assert!(matches!(peer.one(eligibility(2)),
+            Server::TerrorZones(ms::TerrorZones::Eligibility { nonce: 2, result, characters })
+                if result != result::OK && characters.is_empty()));
+        assert!(
+            matches!(peer.one(mc::CharList2 { requested: 64 }), Server::CharList2(list) if list.total == 0)
+        );
+        assert!(matches!(peer.one(eligibility(3)),
+            Server::TerrorZones(ms::TerrorZones::Eligibility { nonce: 3, result, characters })
+                if result == result::OK && characters.is_empty()));
+        for enabled in [true, false] {
+            assert!(matches!(peer.one(terror_create(4, enabled)),
+                Server::TerrorZones(ms::TerrorZones::Create { nonce: 4, game })
+                    if game.request_id == 731 && game.game_token == 0 && game.result != result::OK));
+        }
+    }
+
+    #[test]
+    fn terror_confirmation_is_exact_and_replays_survive_invalidation() {
+        let mut state = TerrorState::default();
+        for mask in 0u8..8 {
+            assert_eq!(
+                terror_mask(Some(std::array::from_fn(|i| mask & (1 << i) != 0))),
+                mask
+            );
+        }
+        assert_eq!(terror_mask(None), 0);
+        let list = |names: &[&str], total| ms::CharList2 {
+            requested: 64,
+            total,
+            characters: names
+                .iter()
+                .map(|name| ms::Character2 {
+                    expiration: u32::MAX,
+                    name: (*name).into(),
+                    statstring: d2_bnet::wire::CBytes(Vec::new()),
+                })
+                .collect(),
+        };
+        state.list(&list(&["Hero"], 2));
+        assert!(state.listed_names.is_none());
+        state.list(&list(&["Hero", "HERO"], 2));
+        assert!(state.listed_names.is_none());
+        state.list(&list(&["Hero", "Other"], 2));
+        let row = || ("Hero".to_string(), 9, 5);
+        assert!(state.confirm([row()]).is_none());
+        assert!(state.confirm([row(), ("HERO".into(), 10, 0)]).is_none());
+        let reply = state.confirm([row(), ("Other".into(), 10, 0)]).unwrap();
+        assert_eq!(
+            (reply[0].name.as_str(), reply[0].mask, reply[1].mask),
+            ("Hero", 5, 0)
+        );
+        let mut hero = games::Selected {
+            name: "Hero".into(),
+            account: "Owner".into(),
+            level: 80,
+            flags: mc::char_flags::EXPANSION,
+            max_difficulty: 2,
+            revision: 9,
+            terror: Some([true, false, true]),
+        };
+        assert!(state.matches(&hero));
+        hero.revision += 1;
+        assert!(!state.matches(&hero));
+        hero.revision -= 1;
+        hero.terror = Some([true, false, false]);
+        assert!(!state.matches(&hero));
+        assert!(state.reserve(7));
+        assert!(state.reserve(8));
+        assert!(!state.reserve(7));
+        assert!(state.confirm([row(), ("New".into(), 10, 0)]).is_none());
+        assert!(state.confirmed.is_empty());
+        state.invalidate();
+        assert!(!state.reserve(8));
+    }
+
+    #[test]
+    fn native_session_never_falls_back_to_legacy_saves_or_starters() {
+        let service = crate::native::test_service();
+        let mut peer = Peer::new(service.address());
+        peer.signed_in("BridgeOwner");
+        let name = "BridgeHero";
+        let create = mc::CharCreate {
+            name: name.into(),
+            character_class: mc::class::AMAZON,
+            flags: mc::char_flags::EXPANSION,
+        };
+        assert!(
+            matches!(peer.one(create.clone()), Server::CharCreate(r) if r.result == result::OK)
+        );
+        let logon = mc::CharLogon { name: name.into() };
+        assert!(matches!(peer.one(logon.clone()), Server::CharLogon(r) if r.result == result::OK));
+
+        // Simulate a misplaced legacy record and selection. Even the refresh
+        // before game creation must use the native inspector.
+        peer.session.profile = roster::Profile::Native34 {
+            inspect: &|_| None,
+            starter: Some(&|_, _| None),
+            encode_d2r: Some(d2_bnet::statstring::encode_character_d2r),
+        };
+        peer.games = Mutex::new(games::Games::for_namespace(
+            service.address(),
+            4000,
+            crate::native::Namespace::Native34,
+        ));
+        assert!(matches!(peer.one(mc::CreateGame::default()),
+            Server::CreateGame(r) if r.result == result::CHAR_NOT_FOUND));
+        assert!(peer.session.lobby.as_ref().unwrap().selection.is_none());
+        assert!(
+            matches!(peer.one(mc::CharList { requested: 8 }), Server::CharList(r) if r.total == 0)
+        );
+        assert!(
+            matches!(peer.one(mc::CharList2 { requested: 8 }), Server::CharList2(r) if r.total == 0)
+        );
+        assert!(matches!(peer.one(acts(1)), Server::CharacterActs(r) if r.characters.is_empty()));
+        assert!(
+            matches!(peer.one(logon.clone()), Server::CharLogon(r) if r.result == result::CHAR_NOT_FOUND)
+        );
+        assert!(
+            matches!(peer.one(mc::CharDelete { request_id: 1, name: name.into() }),
+            Server::CharDelete(r) if r.result == result::CHAR_DELETE_NOT_FOUND)
+        );
+        assert!(
+            matches!(peer.one(mc::CharCreate { name: "OtherHero".into(), ..create }),
+            Server::CharCreate(r) if r.result != result::OK)
+        );
+        let mut legacy = Peer::new(service.address());
+        legacy.signed_in("BridgeOwner");
+        assert!(matches!(legacy.one(logon), Server::CharLogon(r) if r.result == result::OK));
+    }
+
+    #[test]
+    fn local_character_acts_follow_only_committed_saves() -> io::Result<()> {
+        let store = crate::native::test_service();
+        check_character_acts_follow_only_committed_saves(store.address())
+    }
+
+    fn check_character_acts_follow_only_committed_saves(address: SocketAddr) -> io::Result<()> {
+        fn snapshot(baseline: &[u8], acts: [u8; 3]) -> Vec<u8> {
+            let mut bytes = baseline.to_vec();
+            bytes[0xa8..0xab].copy_from_slice(&acts);
+            let sum = checksum(&bytes);
+            bytes[12..16].copy_from_slice(&sum.to_le_bytes());
+            bytes
+        }
+
+        let mut game = Store::new(address);
+        let mut peer = Peer::new(address);
+        let account = format!("ActOwner{}", std::process::id());
+        let name = format!("Travel{:x}", std::process::id());
+        let (a, n) = (account.as_bytes(), name.as_bytes());
+        let create = mc::CharCreate {
+            name: name.clone(),
+            character_class: mc::class::AMAZON,
+            flags: mc::char_flags::EXPANSION,
+        };
+        let delete = mc::CharDelete {
+            request_id: 7,
+            name: name.clone(),
+        };
+        peer.signed_in(&account);
+        let created = Server::CharCreate(ms::CharCreate { result: result::OK });
+        assert_eq!(peer.one(create.clone()), created);
+        assert!(matches!(
+            peer.one(mc::CharList2 { requested: 8 }),
+            Server::CharList2(list) if list.total == 1
+        ));
+        assert_eq!(peer.one(acts(1)), single_act(&name, 1, Some(0)));
+
+        // Model an imported save with three marked towns. Only the game knows
+        // which difficulty it is loading. The lobby must leave the act unknown.
+        let fresh = game.load_character(a, n)?.unwrap();
+        let mut full =
+            initialize_empty_v96_save(&fresh.bytes, &[], &[0; SKILL_COUNT], |_| None).unwrap();
+        full[0x25] = 10;
+        let legacy = snapshot(&full, [0x83, 0x80, 0x84]);
+        assert_eq!(
+            game.save_character(a, n, fresh.version, &fresh.bytes, &legacy)?,
+            SaveOutcome::Stored(fresh.version + 1)
+        );
+        assert_eq!(peer.one(acts(2)), single_act(&name, 2, None));
+
+        let old = game.load_character(a, n)?.unwrap();
+        let before = snapshot(&old.bytes, [0, 0x80, 0]);
+        let after = snapshot(&old.bytes, [0, 0x81, 0]);
+        assert_eq!(peer.one(acts(3)), single_act(&name, 3, None));
+        assert_eq!(
+            game.save_character(a, n, old.version, &old.bytes, &after)?,
+            SaveOutcome::Stored(old.version + 1)
+        );
+        assert_eq!(peer.one(acts(4)), single_act(&name, 4, Some(1)));
+
+        // A delayed Act I checkpoint cannot undo travel, even if one of the
+        // two comparisons happens to match the committed record.
+        for (revision, bytes) in [(old.version, &after), (old.version + 1, &old.bytes)] {
+            assert_eq!(
+                game.save_character(a, n, revision, bytes, &before)?,
+                SaveOutcome::Stale
+            );
+        }
+        assert_eq!(peer.one(acts(5)), single_act(&name, 5, Some(1)));
+        let committed = game.load_character(a, n)?.unwrap();
+        assert_eq!(committed.version, old.version + 1);
+        assert_eq!(committed.bytes, after);
+
+        assert!(
+            matches!(peer.one(delete.clone()), Server::CharDelete(r) if r.result == result::OK)
+        );
+        assert!(matches!(peer.one(acts(6)), Server::CharacterActs(r) if r.characters.is_empty()));
+        assert_eq!(peer.one(create), created);
+        let recreated = game.load_character(a, n)?.unwrap();
+        assert_eq!(recreated.version, committed.version + 2);
+        assert_eq!(
+            game.save_character(a, n, old.version, &old.bytes, &after)?,
+            SaveOutcome::Stale
+        );
+        assert_eq!(peer.one(acts(7)), single_act(&name, 7, Some(0)));
+        assert!(matches!(peer.one(delete), Server::CharDelete(r) if r.result == result::OK));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_current_handoff_can_span_multiple_checkpoints() -> io::Result<()> {
+        let selection = || Selection {
+            name: "Checkpoint".into(),
+            revision: 12,
+            handoff: None,
+        };
+        let mut first = selection();
+        assert!(!first.accepts(11)?);
+        assert!(first.accepts(12)?);
+        assert!(first.accepts(13)?);
+        assert!(!first.accepts(14)?);
+        first.joined()?;
+        assert!(first.accepts(15)?);
+        let mut next = selection();
+        next.joined()?;
+        assert!(!first.accepts(15)?);
+        assert!(next.accepts(15)?);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_failure_and_out_of_order_requests_never_expose_the_roster() {
+        let mut peer = Peer::new(([127, 0, 0, 1], 0).into());
+        let refused = ms::Startup {
+            result: result::STARTUP_REALM_UNAVAILABLE,
+        };
+        assert!(peer.send(mc::CharList2 { requested: 8 }).is_err());
+        assert_eq!(
+            peer.one(mc::Startup::default()),
+            Server::from(refused.clone())
+        );
+        assert!(peer.send(acts(1)).is_err());
+        assert!(peer.send(mc::CharLogon::default()).is_err());
+        peer.signed_in("Fixture");
+        assert!(peer.send(acts(2)).is_err());
+        assert!(matches!(peer.one(mc::Motd {}), Server::Motd(m) if !m.text.is_empty()));
+        assert!(peer.send(mc::CancelGameCreate {}).unwrap().is_empty());
+        assert_eq!(peer.one(mc::Startup::default()), Server::from(refused));
+        assert!(peer.send(mc::Motd {}).is_err());
+    }
+
+    #[test]
+    fn unselected_game_requests_are_correlated_and_never_grant_a_ticket() {
+        let mut peer = Peer::new(([127, 0, 0, 1], 0).into());
+        peer.signed_in("Fixture");
+        let request_id = 55;
+        let list = peer.one(mc::GameList {
+            request_id,
+            ..Default::default()
+        });
+        assert!(matches!(list, Server::GameList(r) if r.request_id == request_id && r.is_end()));
+        let info = peer.one(mc::GameInfo {
+            request_id,
+            ..Default::default()
+        });
+        assert!(
+            matches!(info, Server::GameInfo(r) if r.request_id == request_id
+            && r.status == ms::GAME_INFO_NONE && r.details.is_none())
+        );
+        assert_eq!(
+            peer.one(mc::CreateGame {
+                request_id,
+                ..Default::default()
+            }),
+            Server::CreateGame(ms::CreateGame {
+                request_id,
+                result: result::LOGON_FAILED,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            peer.one(mc::JoinGame {
+                request_id,
+                ..Default::default()
+            }),
+            Server::JoinGame(ms::JoinGame {
+                request_id,
+                result: result::LOGON_FAILED,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn local_gateway_restart_keeps_live_owners_until_close_then_allows_id_reuse() -> io::Result<()>
+    {
+        let store = crate::native::test_service();
+        check_gateway_restart_keeps_live_owners_until_close_then_allows_id_reuse(store.address())
+    }
+
+    fn check_gateway_restart_keeps_live_owners_until_close_then_allows_id_reuse(
+        address: SocketAddr,
+    ) -> io::Result<()> {
+        use crate::realm::{
+            CONTROL_POLL,
+            wire::{self, DecodedRequest, Membership},
+        };
+        use d2_realm::control::{GsRecord, encode_gs_record};
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let gsid = 0x1a_2c;
+        let id = 734;
+        let mut backend = Store::new(address);
+        let mut host = GsRecord {
+            ip: [127, 0, 0, 1],
+            game_port: 59874,
+            maxgame: 1,
+            live: 0,
+            full: 0,
+            labels: Vec::new(),
+        };
+        let name = format!("Gate{:x}", std::process::id());
+        let create = mc::CharCreate {
+            name: name.clone(),
+            character_class: mc::class::AMAZON,
+            flags: mc::char_flags::EXPANSION,
+        };
+        let delete = mc::CharDelete {
+            request_id: 17,
+            name: name.to_ascii_lowercase(),
+        };
+        let blocked = Server::CharDelete(ms::CharDelete {
+            request_id: 17,
+            result: result::CHAR_DELETE_NOT_FOUND,
+        });
+        for account in ["OldOwner", "NewOwner"] {
+            backend.put_heartbeat(gsid, &encode_gs_record(&host))?;
+            let mut peer = Peer::new(address);
+            peer.games = Mutex::new(games::Games::new(address, host.game_port));
+            peer.signed_in(account);
+            assert!(matches!(peer.one(create.clone()), Server::CharCreate(r) if r.result == 0));
+            assert!(matches!(peer.one(mc::CharLogon { name: name.clone() }),
+                Server::CharLogon(r) if r.result == 0));
+
+            let worker = thread::spawn(move || -> io::Result<_> {
+                for is_create in [true, false] {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let frame = loop {
+                        if let Some(frame) = backend.pop_request(gsid)? {
+                            break frame;
+                        }
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(CONTROL_POLL);
+                    };
+                    let DecodedRequest::Request(req) = wire::decode_request(&frame)? else {
+                        panic!("expected gateway control request");
+                    };
+                    if is_create {
+                        host.live = 1;
+                        host.full = 1;
+                        backend.put_heartbeat(gsid, &encode_gs_record(&host))?;
+                    } else {
+                        let wire::RequestKind::Join(join) = &req.kind else {
+                            panic!()
+                        };
+                        assert_eq!(join.account, account);
+                        assert_eq!(join.game_id, id);
+                    }
+                    backend.put_reply(req.seqno, &req.reply(0, id))?;
+                }
+                Ok((backend, host))
+            });
+            let game = mc::CreateGame {
+                game_name: "Return".into(),
+                max_players: 1,
+                difficulty: mc::difficulty::NORMAL,
+                ..Default::default()
+            };
+            assert!(matches!(peer.one(game), Server::CreateGame(r) if r.result == 0));
+            let join = mc::JoinGame {
+                game_name: "Return".into(),
+                ..Default::default()
+            };
+            assert!(
+                matches!(peer.one(join), Server::JoinGame(r) if r.result == 0 && r.game_token == id)
+            );
+            (backend, host) = worker.join().unwrap()?;
+            assert_eq!(peer.one(delete.clone()), blocked);
+            if account == "OldOwner" {
+                backend.push_events(&[&wire::encode_game_info(
+                    1,
+                    id,
+                    Membership::Enter,
+                    1,
+                    &name,
+                    account,
+                    1,
+                    0,
+                )])?;
+                peer.games.lock().unwrap().tick()?;
+            }
+            drop(peer);
+
+            // The first game already consumed ENTER. The second still has
+            // an unclaimed vouch and must ignore a leave for the old owner.
+            let mut restarted = Peer::new(address);
+            restarted.signed_in(account);
+            assert_eq!(restarted.one(delete.clone()), blocked);
+            if account == "OldOwner" {
+                backend.push_events(&[&wire::encode_close_game(2, id)])?;
+            } else {
+                backend.push_events(&[&wire::encode_game_info(
+                    2,
+                    id,
+                    Membership::Leave,
+                    0,
+                    &name,
+                    "OldOwner",
+                    1,
+                    0,
+                )])?;
+                assert_eq!(restarted.one(delete.clone()), blocked);
+                host.live = 0;
+                backend.put_heartbeat(gsid, &encode_gs_record(&host))?;
+            }
+            assert!(
+                matches!(restarted.one(delete.clone()), Server::CharDelete(r) if r.result == 0)
+            );
+            host.live = 0;
+            host.full = 0;
+        }
+        host.full = 1;
+        backend.put_heartbeat(gsid, &encode_gs_record(&host))
+    }
+
+    #[test]
+    fn local_roster_acts_and_return_recheck_the_selected_save_across_connections() -> io::Result<()>
+    {
+        let store = crate::native::test_service();
+        check_roster_acts_and_return_recheck_the_selected_save_across_connections(store.address())
+    }
+
+    fn check_roster_acts_and_return_recheck_the_selected_save_across_connections(
+        address: SocketAddr,
+    ) -> io::Result<()> {
+        let mut peer = Peer::new(address);
+        let account = format!("Mcp{}", std::process::id());
+        let name = format!("Lake{:x}", std::process::id());
+        let create = mc::CharCreate {
+            name: name.clone(),
+            character_class: mc::class::AMAZON,
+            flags: mc::char_flags::EXPANSION,
+        };
+        let logon = mc::CharLogon {
+            name: name.to_ascii_lowercase(),
+        };
+        let delete = mc::CharDelete {
+            request_id: 12,
+            name: logon.name.clone(),
+        };
+        peer.signed_in(&account);
+        assert_eq!(
+            peer.one(create.clone()),
+            Server::CharCreate(ms::CharCreate { result: result::OK })
+        );
+        let old = peer.one(mc::CharList { requested: 8 });
+        assert!(peer.send(acts(0)).is_err());
+        let list = peer.one(mc::CharList2 { requested: 8 });
+        let (Server::CharList(old), Server::CharList2(list)) = (old, list) else {
+            panic!("expected both list formats");
+        };
+        assert_eq!(list.total, 1);
+        assert_eq!(old.characters[0].statstring, list.characters[0].statstring);
+        assert_eq!(peer.one(acts(1)), single_act(&name, 1, Some(0)));
+        let selected = Server::CharLogon(ms::CharLogon { result: result::OK });
+        assert_eq!(peer.one(logon.clone()), selected);
+
+        // Simulate the handoff and two committed saves before the next MCP request.
+        let lobby = peer.session.lobby.as_mut().unwrap();
+        lobby.selection.as_mut().unwrap().joined()?;
+        let (a, n) = (account.as_bytes(), name.as_bytes());
+        let fresh = peer.store.load_character(a, n)?.unwrap();
+        let full =
+            initialize_empty_v96_save(&fresh.bytes, &[], &[0; SKILL_COUNT], |_| None).unwrap();
+        assert_eq!(
+            peer.store
+                .save_character(a, n, fresh.version, &fresh.bytes, &full)?,
+            SaveOutcome::Stored(fresh.version + 1)
+        );
+        let mut updated = full.clone();
+        updated[0x2b] = 45;
+        updated[0xa8] = 0x83;
+        let sum = checksum(&updated);
+        updated[12..16].copy_from_slice(&sum.to_le_bytes());
+        assert_eq!(
+            peer.store
+                .save_character(a, n, fresh.version + 1, &full, &updated)?,
+            SaveOutcome::Stored(fresh.version + 2)
+        );
+        let hero = lobby
+            .refresh(&mut peer.store, peer.session.profile)?
+            .unwrap();
+        assert_eq!(
+            (&hero.account, &hero.name, hero.level),
+            (&account, &name, 45)
+        );
+        assert_eq!(
+            lobby.selection.as_ref().unwrap().revision,
+            fresh.version + 2
+        );
+        assert_eq!(peer.one(acts(2)), single_act(&name, 2, Some(3)));
+
+        // Deleting and recreating an identical name also advances twice.
+        let mut other = Peer::new(address);
+        other.signed_in(&account);
+        assert_eq!(
+            other.one(delete.clone()),
+            Server::CharDelete(ms::CharDelete {
+                request_id: 12,
+                result: result::OK,
+            })
+        );
+        assert_eq!(
+            other.one(create),
+            Server::CharCreate(ms::CharCreate { result: result::OK })
+        );
+        let join = peer.one(mc::JoinGame {
+            request_id: 27,
+            ..Default::default()
+        });
+        assert!(matches!(join, Server::JoinGame(r) if r.request_id == 27
+            && r.result == result::CHAR_NOT_FOUND && r.game_token == 0));
+        assert_eq!(peer.one(logon.clone()), selected);
+        assert!(
+            matches!(peer.one(mc::CharLogon::default()), Server::CharLogon(r)
+            if r.result == result::CHAR_NOT_FOUND)
+        );
+        assert!(peer.session.lobby.as_ref().unwrap().selection.is_none());
+        assert_eq!(peer.one(logon), selected);
+        assert!(matches!(peer.one(delete), Server::CharDelete(r) if r.result == result::OK));
+        assert!(peer.session.lobby.as_ref().unwrap().selection.is_none());
+        Ok(())
+    }
+}

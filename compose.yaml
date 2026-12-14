@@ -1,0 +1,49 @@
+services:
+  gateway:
+    build: .
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      D2_GATEWAY_BIND: "0.0.0.0:${D2_GATEWAY_PORT:-6112}"
+      D2_GATEWAY_MCP_BIND: "0.0.0.0:${D2_GATEWAY_MCP_PORT:-6113}"
+      D2_GATEWAY_ADVERTISE: "${D2_GATEWAY_ADVERTISE:-127.0.0.1}"
+      D2_GATEWAY_GAME_PORT: "${D2_GATEWAY_GAME_PORT:-4000}"
+      D2_GATEWAY_REALM: "${D2_GATEWAY_REALM:-Local}"
+      D2_GATEWAY_BACKEND: "${D2_GATEWAY_BACKEND:-redb}"
+      D2_GATEWAY_DATABASE: "${D2_GATEWAY_DATABASE:-/var/lib/d2-gateway/realm.redb}"
+      D2_GATEWAY_DB_HOST: "${D2_GATEWAY_DB_HOST:-}"
+      D2_GATEWAY_DB_PORT: "${D2_GATEWAY_DB_PORT:-5432}"
+      D2_GATEWAY_DB_USER: "${D2_GATEWAY_DB_USER:-gateway}"
+      D2_GATEWAY_DB_NAME: "${D2_GATEWAY_DB_NAME:-gateway}"
+      D2_GATEWAY_DB_PASSWORD_FILE: "${D2_GATEWAY_SECRETS_DIR:+/run/secrets/db-password}"
+    volumes:
+      - redb:/var/lib/d2-gateway
+      - "${D2_GATEWAY_SECRETS_DIR:-empty-secrets}:/run/secrets:ro"
+    ports:
+      - "${D2_GATEWAY_PUBLISH_IP:-127.0.0.1}:${D2_GATEWAY_PORT:-6112}:${D2_GATEWAY_PORT:-6112}"
+      - "${D2_GATEWAY_PUBLISH_IP:-127.0.0.1}:${D2_GATEWAY_MCP_PORT:-6113}:${D2_GATEWAY_MCP_PORT:-6113}"
+      # The companion host uses the gateway's network namespace.
+      - "${D2_GATEWAY_PUBLISH_IP:-127.0.0.1}:${D2_GATEWAY_GAME_PORT:-4000}:${D2_GATEWAY_GAME_PORT:-4000}"
+
+  postgres:
+    profiles: [postgres]
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_USER: "${D2_GATEWAY_DB_USER:-gateway}"
+      POSTGRES_DB: "${D2_GATEWAY_DB_NAME:-gateway}"
+      POSTGRES_PASSWORD_FILE: /run/secrets/db-password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - "${D2_GATEWAY_SECRETS_DIR:-empty-secrets}:/run/secrets:ro"
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  redb:
+  pgdata:
+  empty-secrets:

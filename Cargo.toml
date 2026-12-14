@@ -1,0 +1,32 @@
+[package]
+name = "d2-gateway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/5andr0/d2-gateway"
+description = "Account and realm gateway for private Diablo II games hosted by d2-server"
+publish = false
+
+[dependencies]
+bincode = "=2.0.1"
+ctrlc = { version = "=3.5.2", features = ["termination"] }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", default-features = false, features = ["server"] }
+d2-realm = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+getrandom = "=0.4.3"
+postgres = { version = "0.19", default-features = false }
+redb = "=2.6.3"
+sha1 = "=0.10.7"
+serde_json = "1"
+subtle = "=2.6.1"
+
+[dev-dependencies]
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", features = ["client", "server"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+tempfile = "3"
+
+[profile.iter]
+inherits = "dev"
+debug = 0

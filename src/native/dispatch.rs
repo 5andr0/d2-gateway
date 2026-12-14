@@ -1,0 +1,416 @@
+//! The realm protocol sends transaction bodies as byte strings. Match the complete
+//! request against known versions and execute only the corresponding Rust operation.
+//! The embedded store never runs supplied code.
+
+use super::{
+    Bytes, Db, Expiry, Namespace, Reply, Result, commands, number, pair, roster, soj, stash_key,
+};
+use std::{ops::Range, sync::LazyLock};
+
+macro_rules! script {
+    ($name:literal) => {
+        include_bytes!(concat!("../realm/scripts/", $name, ".lua")).as_slice()
+    };
+}
+
+pub(super) static SAVE_SALE: LazyLock<Bytes> = LazyLock::new(|| {
+    [
+        b"local function save_character()\n".as_slice(),
+        script!("save_character"),
+        b"end\n",
+        script!("sale"),
+    ]
+    .concat()
+});
+
+fn transaction(parts: &[Bytes]) -> Result<(&[Bytes], &[Bytes])> {
+    let [count, body @ ..] = parts else {
+        return Err("missing transaction length");
+    };
+    let n = usize::try_from(number(count)?).map_err(|_| "invalid key count")?;
+    body.split_at_checked(n).ok_or("truncated transaction")
+}
+
+fn pair_arity(op: &[u8]) -> Option<usize> {
+    match op {
+        b"D2PAIR.LOAD1" => Some(5),
+        b"D2PAIR.SAVE1" => Some(15),
+        b"D2PAIR.SOJ1" => Some(19),
+        _ => None,
+    }
+}
+
+fn pair_request(op: &[u8], count: usize, namespace: Namespace) -> Result<bool> {
+    match pair_arity(op) {
+        None => Ok(false),
+        Some(n) if n == count && namespace == Namespace::Native34 => Ok(true),
+        Some(_) => Err("invalid pair command or namespace"),
+    }
+}
+
+// Zero-based positions in the full RESP array. All identifying fields precede
+// the images, so framing and direct engine calls can share the same check.
+// The combined sale puts its fifth key before the two save arguments.
+fn save_slots(prefix: &[Bytes], count: usize, namespace: Namespace) -> Result<Range<usize>> {
+    if let Some(op) = prefix.first()
+        && pair_request(op, count, namespace)?
+    {
+        if count == 5 || prefix.len() < 7 {
+            return Ok(0..0);
+        }
+        if !prefix[1].starts_with(b"realmd:char:")
+            || !prefix[2].starts_with(b"realmd:charver:")
+            || !prefix[3].starts_with(b"realmd:chars:")
+            || prefix[4] != b"realmd:dirty"
+            || !prefix[5].starts_with(b"realmd:stash:")
+            || !prefix[6].starts_with(b"realmd:stashver:")
+        {
+            return Err("invalid pair save keys");
+        }
+        return Ok(11..15);
+    }
+    let (data, slots) = match prefix {
+        [op, key, ..] if op == b"SET" && count == 3 && key.starts_with(b"realmd:char:") => {
+            return Ok(2..3);
+        }
+        [op, script, n, first, second, ..] if op == b"EVAL" => {
+            match (count, n.as_slice(), script.as_slice()) {
+                (12 | 13, b"5", s) if s == script!("change") => (second, 11..12),
+                (12, b"4", s) if s == script!("save_character") => (first, 10..12),
+                (17, b"5", s) if s == SAVE_SALE.as_slice() => (first, 11..13),
+                _ => return Ok(0..0),
+            }
+        }
+        _ => return Ok(0..0),
+    };
+    if !data.starts_with(b"realmd:char:") {
+        return Err("invalid character data key");
+    }
+    Ok(slots)
+}
+
+pub(super) fn save_bounds(
+    prefix: &[Bytes],
+    count: usize,
+    namespace: Namespace,
+) -> Result<Option<Range<usize>>> {
+    let slot = prefix.len();
+    Ok(save_slots(prefix, count, namespace)?
+        .contains(&slot)
+        .then(|| image_bounds(prefix, slot, namespace)))
+}
+
+fn image_bounds(prefix: &[Bytes], slot: usize, namespace: Namespace) -> Range<usize> {
+    // Only the fourth pair image can represent an absent prior record.
+    if slot == 14 && prefix[10] == b"0" {
+        return 0..1;
+    }
+    namespace.save_lengths()
+}
+
+/// Declare the complete read/write set before the store starts the transaction.
+pub(super) fn keys(
+    cmd: &[Bytes],
+    namespace: Namespace,
+) -> Result<impl Iterator<Item = &Bytes> + Clone> {
+    let [op, args @ ..] = cmd else {
+        return Err("missing operation");
+    };
+    if pair_request(op, cmd.len(), namespace)? {
+        let end = if op == b"D2PAIR.LOAD1" { 5 } else { 7 };
+        return Ok(cmd[1..end].iter().chain(cmd.get(15)));
+    }
+    let declared = match op.as_slice() {
+        b"EVAL" => {
+            let keys = transaction(args.get(1..).ok_or("missing script")?)?.0;
+            // Bound the staged read set before copying any large records.
+            if keys.len() > 1 + 3 * d2_bnet::mcp_server::MAX_CHARACTER_ACTS {
+                return Err("too many transaction keys");
+            }
+            Ok(keys)
+        }
+        b"MGET" if args.len() == 2 => Ok(args),
+        b"MGET" => Err("invalid load arguments"),
+        _ => args.get(..1).ok_or("missing key"),
+    }?;
+    if declared.iter().any(|key| stash_key(key))
+        && (namespace != Namespace::Native34 || !matches!(op.as_slice(), b"GET" | b"MGET"))
+    {
+        return Err("reserved stash key");
+    }
+    Ok(declared.iter().chain(None))
+}
+
+pub(super) fn apply(
+    db: &mut Db,
+    expiry: &mut Expiry,
+    cmd: &[Bytes],
+    namespace: Namespace,
+) -> Result<Reply> {
+    for slot in save_slots(cmd, cmd.len(), namespace)? {
+        if !image_bounds(cmd, slot, namespace).contains(&cmd[slot].len()) {
+            return Err("invalid character save length");
+        }
+    }
+    let [op, script, parts @ ..] = cmd else {
+        return Err("missing key");
+    };
+    if pair_request(op, cmd.len(), namespace)? {
+        return pair::apply(db, cmd);
+    }
+    if op != b"EVAL" {
+        return commands::command(db, expiry, cmd, namespace);
+    }
+    let (keys, args) = transaction(parts)?;
+    match script.as_slice() {
+        s if s == script!("register") => roster::register(db, keys, args),
+        s if s == script!("names") => roster::names(db, keys, args),
+        s if s == script!("snapshot") => roster::snapshot(db, keys, args, namespace),
+        s if s == script!("change") => roster::change(db, keys, args),
+        s if s == script!("save_character") => roster::save(db, keys, args),
+        s if s == script!("load_grants") => commands::grants(db, expiry, keys, args),
+        s if s == script!("heartbeat") => commands::heartbeat(db, expiry, keys, args),
+        s if s == script!("enqueue") => commands::enqueue(db, expiry, keys, args),
+        s if s == SAVE_SALE.as_slice() => soj::sale(db, keys, args, true),
+        _ => Err("unknown realm transaction"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::resp;
+    use std::io::{self, Write};
+
+    fn frame(count: usize, prefix: &[Bytes]) -> Bytes {
+        let mut data = format!("*{count}\r\n").into_bytes();
+        for arg in prefix {
+            write!(data, "${}\r\n", arg.len()).unwrap();
+            data.extend_from_slice(arg);
+            data.extend_from_slice(b"\r\n");
+        }
+        data
+    }
+
+    fn rejects_header(namespace: Namespace, count: usize, prefix: &[Bytes], length: usize) {
+        let mut data = frame(count, prefix);
+        write!(data, "${length}\r\nunread").unwrap();
+        let mut input = data.as_slice();
+        assert_eq!(
+            resp::command(&mut input, namespace).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(input.ends_with(b"unread"));
+    }
+
+    #[test]
+    fn save_slots_limit_both_images_before_reading_or_committing() {
+        let data = b"realmd:char:alice:Hero".to_vec();
+        let mut change = vec![
+            b"EVAL".to_vec(),
+            script!("change").to_vec(),
+            b"5".to_vec(),
+            b"realmd:charver:alice/Hero".to_vec(),
+            data.clone(),
+        ];
+        change.resize(12, b"realmd:x".to_vec());
+        let mut delete = change.clone();
+        delete.push(b"1".to_vec());
+        let mut save = vec![
+            b"EVAL".to_vec(),
+            script!("save_character").to_vec(),
+            b"4".to_vec(),
+            data.clone(),
+        ];
+        save.resize(12, b"realmd:x".to_vec());
+        let mut sale = vec![
+            b"EVAL".to_vec(),
+            SAVE_SALE.to_vec(),
+            b"5".to_vec(),
+            data.clone(),
+        ];
+        sale.resize(17, b"realmd:x".to_vec());
+        let set = vec![b"SET".to_vec(), data, vec![]];
+        for (mut cmd, slots) in [
+            (set, 2..3),
+            (change, 11..12),
+            (delete, 11..12),
+            (save, 10..12),
+            (sale, 11..13),
+        ] {
+            for (namespace, min, max) in [
+                (Namespace::Legacy, 48, 16_383),
+                (Namespace::Native34, 1, 1_048_575),
+            ] {
+                for len in [min, max] {
+                    for slot in slots.clone() {
+                        cmd[slot] = vec![0xff; len];
+                    }
+                    let data = frame(cmd.len(), &cmd);
+                    assert_eq!(resp::command(&mut data.as_slice(), namespace).unwrap(), cmd);
+                }
+                for slot in slots.clone() {
+                    for invalid in [min - 1, max + 1] {
+                        rejects_header(namespace, cmd.len(), &cmd[..slot], invalid);
+                        cmd[slot].resize(invalid, 0);
+                        let mut db = Db::new();
+                        assert_eq!(
+                            apply(&mut db, &mut Expiry::new(), &cmd, namespace),
+                            Err("invalid character save length")
+                        );
+                        assert!(db.is_empty());
+                        cmd[slot].resize(min, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_bulk_exception_excludes_metadata_and_unknown_commands() {
+        let native = Namespace::Native34;
+        let mut cmd = vec![
+            b"EVAL".to_vec(),
+            script!("save_character").to_vec(),
+            b"4".to_vec(),
+            b"realmd:char:alice:Hero".to_vec(),
+        ];
+        cmd.resize(10, b"realmd:x".to_vec());
+        rejects_header(native, 12, &cmd[..9], 65_537);
+        rejects_header(native, 13, &cmd, 65_537);
+        cmd[1].push(b' ');
+        rejects_header(native, 12, &cmd, 65_537);
+        for op in [b"SET".as_slice(), b"RPUSH"] {
+            rejects_header(native, 3, &[op.to_vec(), b"realmd:gsev".to_vec()], 65_537);
+        }
+    }
+
+    fn pair_save(sale: bool) -> Vec<Bytes> {
+        let mut cmd = vec![
+            b"D2PAIR.SAVE1".to_vec(),
+            b"realmd:char:a:Hero".to_vec(),
+            b"realmd:charver:a/Hero".to_vec(),
+            b"realmd:chars:a".to_vec(),
+            b"realmd:dirty".to_vec(),
+            b"realmd:stash:a:0".to_vec(),
+            b"realmd:stashver:a:0".to_vec(),
+            b"1".to_vec(),
+            b"Hero".to_vec(),
+            b"a/Hero".to_vec(),
+            b"1".to_vec(),
+        ];
+        cmd.resize(15, vec![1]);
+        if sale {
+            cmd[0] = b"D2PAIR.SOJ1".to_vec();
+            cmd.extend([
+                b"realmd:soj:6".to_vec(),
+                b"sale".to_vec(),
+                b"1".to_vec(),
+                b"2".to_vec(),
+            ]);
+        }
+        cmd
+    }
+
+    #[test]
+    fn pair_keys_and_arity_are_native_only() {
+        let native = Namespace::Native34;
+        let save = pair_save(false);
+        let sale = pair_save(true);
+        let load = vec![
+            b"D2PAIR.LOAD1".to_vec(),
+            save[2].clone(),
+            save[1].clone(),
+            save[6].clone(),
+            save[5].clone(),
+        ];
+        assert!(keys(&load, native).unwrap().eq(&load[1..]));
+        assert!(keys(&save, native).unwrap().eq(&save[1..7]));
+        assert!(
+            keys(&sale, native)
+                .unwrap()
+                .eq(sale[1..7].iter().chain([&sale[15]]))
+        );
+        for mut cmd in [load, save, sale] {
+            assert!(keys(&cmd, Namespace::Legacy).is_err());
+            assert!(apply(&mut Db::new(), &mut Expiry::new(), &cmd, Namespace::Legacy).is_err());
+            assert!(keys(&cmd[..cmd.len() - 1], native).is_err());
+            cmd.push(vec![]);
+            assert!(keys(&cmd, native).is_err());
+        }
+    }
+
+    #[test]
+    fn pair_framing_limits_all_four_images_and_only_those_images() {
+        let native = Namespace::Native34;
+        for sale in [false, true] {
+            let mut cmd = pair_save(sale);
+            cmd[11..15].fill(vec![7; 1_048_575]);
+            assert_eq!(
+                resp::command(&mut frame(cmd.len(), &cmd).as_slice(), native).unwrap(),
+                cmd
+            );
+            cmd[11..15].fill(vec![1]);
+            for slot in 11..15 {
+                for len in [0, 1_048_576] {
+                    rejects_header(native, cmd.len(), &cmd[..slot], len);
+                    cmd[slot].resize(len, 0);
+                    assert_eq!(
+                        apply(&mut Db::new(), &mut Expiry::new(), &cmd, native),
+                        Err("invalid character save length")
+                    );
+                    cmd[slot].resize(1, 0);
+                }
+            }
+            rejects_header(native, cmd.len(), &cmd[..10], 65_537);
+            if sale {
+                rejects_header(native, cmd.len(), &cmd[..15], 65_537);
+            }
+            rejects_header(Namespace::Legacy, cmd.len(), &cmd[..11], 65_537);
+            rejects_header(native, cmd.len() + 1, &cmd[..11], 65_537);
+            for slot in 0..7 {
+                let mut bad = cmd[..11].to_vec();
+                bad[slot][0] = b'?';
+                rejects_header(native, cmd.len(), &bad, 65_537);
+            }
+            cmd[10] = b"0".to_vec();
+            rejects_header(native, cmd.len(), &cmd[..14], 1);
+            cmd[14].clear();
+            assert_eq!(
+                resp::command(&mut frame(cmd.len(), &cmd).as_slice(), native).unwrap(),
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn only_exact_transactions_can_change_records() {
+        let mut db = Db::new();
+        let mut expiry = Expiry::new();
+        let mut cmd = [
+            b"EVAL".to_vec(),
+            script!("register").to_vec(),
+            b"2".to_vec(),
+            b"realmd:gateway:account:hero".to_vec(),
+            b"realmd:chars:hero".to_vec(),
+            vec![1; 20],
+        ];
+        assert!(keys(&cmd, Namespace::Legacy).unwrap().eq(&cmd[3..5]));
+        cmd[1].push(b' ');
+        assert!(apply(&mut db, &mut expiry, &cmd, Namespace::Legacy).is_err());
+        assert!(db.is_empty());
+        cmd[1].pop();
+        assert_eq!(
+            apply(&mut db, &mut expiry, &cmd, Namespace::Legacy),
+            Ok(Reply::Int(1))
+        );
+        assert_eq!(
+            apply(&mut db, &mut expiry, &cmd, Namespace::Legacy),
+            Ok(Reply::Int(0))
+        );
+        for invalid in ["4", "-1", "9223372036854775808"] {
+            cmd[2] = invalid.as_bytes().to_vec();
+            assert!(keys(&cmd, Namespace::Legacy).is_err());
+        }
+    }
+}
