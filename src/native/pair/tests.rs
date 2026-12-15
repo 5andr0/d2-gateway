@@ -1,7 +1,7 @@
 use super::*;
 use d2_save::save_header::MAGIC;
 
-fn image(flags: u16, level: u8) -> Bytes {
+fn image_for(edition: u8, flags: u16, level: u8) -> Bytes {
     let mut blank = vec![0; 403 + 298 + 80 + 52];
     blank[..4].copy_from_slice(&MAGIC);
     blank[4..8].copy_from_slice(&105u32.to_le_bytes());
@@ -12,7 +12,7 @@ fn image(flags: u16, level: u8) -> Bytes {
     let HeaderLadder::LadderV104(ladder) = &mut head.header.ladder else {
         panic!()
     };
-    ladder.game_version = game_version::WARLOCK;
+    ladder.game_version = edition;
     head.header.preview_name[..4].copy_from_slice(b"Iris");
     head.header.status = flags as u8;
     head.header.level = level;
@@ -20,6 +20,10 @@ fn image(flags: u16, level: u8) -> Bytes {
     head.header.size = head.encode().len() as u32;
     head.header.checksum = checksum(&head.encode());
     head.encode()
+}
+
+fn image(flags: u16, level: u8) -> Bytes {
+    image_for(game_version::WARLOCK, flags, level)
 }
 
 fn fixture() -> (Db, Vec<Bytes>) {
@@ -159,13 +163,89 @@ fn rejects_aliases_malformed_images_and_bad_revisions_without_writes() {
             assert!(apply(&mut db, &bad).is_err());
         }
     }
-    for (flags, suffix) in [(0, "sc"), (4, "hc"), (64, "scl"), (68, "hcl")] {
-        assert_eq!(mode(&image(flags, 1), b"Iris").unwrap(), suffix.as_bytes());
+    for (edition, prefix) in [
+        (game_version::CLASSIC, "e1:"),
+        (game_version::EXPANSION, "e2:"),
+        (game_version::WARLOCK, ""),
+    ] {
+        for (flags, suffix) in [(0, "sc"), (4, "hc"), (64, "scl"), (68, "hcl")] {
+            let expected = format!("{prefix}{suffix}");
+            assert_eq!(
+                mode(&image_for(edition, flags, 1), b"Iris").unwrap(),
+                expected.as_bytes()
+            );
+        }
+    }
+    for bad_edition in [0u8, 4] {
+        assert_eq!(
+            mode(&image_for(bad_edition, 0, 1), b"Iris"),
+            Err(BAD_IMAGE)
+        );
     }
     let mut bad = cmd.clone();
     bad[11] = image(0, 8);
     assert!(apply(&mut db, &bad).is_err());
+    let mut cross_edition = cmd.clone();
+    cross_edition[11] = image_for(game_version::EXPANSION, char_flags::HARDCORE | char_flags::LADDER, 8);
+    assert!(apply(&mut db, &cross_edition).is_err());
     assert_eq!(db, before);
+}
+
+#[test]
+fn separates_edition_1_2_and_3_stashes_atomically() {
+    let mut db = Db::new();
+    for (edition, suffix, payload) in [
+        (game_version::CLASSIC, "e1:sc", b"classic".as_slice()),
+        (game_version::EXPANSION, "e2:sc", b"expansion".as_slice()),
+        (game_version::WARLOCK, "sc", b"rotw".as_slice()),
+    ] {
+        let initial = image_for(edition, 0, 1);
+        let next = image_for(edition, 0, 2);
+        let char_key = b"realmd:char:Alice:Iris".to_vec();
+        let ver_key = b"realmd:charver:Alice/Iris".to_vec();
+        db.insert(char_key.clone(), Value::Blob(initial.clone()));
+        db.insert(ver_key.clone(), Value::Blob(b"0".to_vec()));
+        let stash_key = format!("realmd:stash:alice:{suffix}").into_bytes();
+        let stash_ver = format!("realmd:stashver:alice:{suffix}").into_bytes();
+        let cmd = vec![
+            b"D2PAIR.SAVE1".to_vec(),
+            char_key,
+            ver_key,
+            b"realmd:chars:Alice".to_vec(),
+            b"realmd:dirty".to_vec(),
+            stash_key.clone(),
+            stash_ver.clone(),
+            b"0".to_vec(),
+            b"Iris".to_vec(),
+            b"Alice/Iris".to_vec(),
+            b"0".to_vec(),
+            next,
+            initial,
+            payload.to_vec(),
+            Vec::new(),
+        ];
+        assert_eq!(
+            apply(&mut db, &cmd),
+            Ok(Reply::Array(vec![
+                Reply::Bulk(b"1".to_vec()),
+                Reply::Bulk(b"1".to_vec()),
+            ]))
+        );
+        assert_eq!(db[&stash_key], Value::Blob(payload.to_vec()));
+        // Mismatched edition key must be rejected for this character.
+        let wrong_suffix = if edition == game_version::WARLOCK { "e2:sc" } else { "sc" };
+        let wrong_load = vec![
+            b"D2PAIR.LOAD1".to_vec(),
+            b"realmd:charver:Alice/Iris".to_vec(),
+            b"realmd:char:Alice:Iris".to_vec(),
+            format!("realmd:stashver:alice:{wrong_suffix}").into_bytes(),
+            format!("realmd:stash:alice:{wrong_suffix}").into_bytes(),
+        ];
+        assert_eq!(apply(&mut db, &wrong_load), Err(BAD_KEYS));
+    }
+    assert_eq!(db[b"realmd:stash:alice:e1:sc".as_slice()], Value::Blob(b"classic".to_vec()));
+    assert_eq!(db[b"realmd:stash:alice:e2:sc".as_slice()], Value::Blob(b"expansion".to_vec()));
+    assert_eq!(db[b"realmd:stash:alice:sc".as_slice()], Value::Blob(b"rotw".to_vec()));
 }
 
 #[test]

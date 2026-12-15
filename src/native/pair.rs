@@ -36,8 +36,15 @@ fn mode(image: &[u8], name: &[u8]) -> Result<&'static [u8]> {
     reader
         .contents(b"gf", "character stats")
         .map_err(|_| BAD_IMAGE)?;
+    let HeaderLadder::LadderV104(ladder) = &h.ladder else {
+        return Err(BAD_IMAGE);
+    };
+    let edition = ladder.game_version;
     if h.version != 105
-        || !matches!(&h.ladder, HeaderLadder::LadderV104(l) if l.game_version == game_version::WARLOCK)
+        || !matches!(
+            edition,
+            game_version::CLASSIC | game_version::EXPANSION | game_version::WARLOCK
+        )
         || h.size as usize != image.len()
         || h.checksum != checksum(image)
         || !h
@@ -48,17 +55,25 @@ fn mode(image: &[u8], name: &[u8]) -> Result<&'static [u8]> {
         return Err(BAD_IMAGE);
     }
     let status = u16::from(h.status);
-    Ok(
-        match (
-            status & char_flags::HARDCORE != 0,
-            status & char_flags::LADDER != 0,
-        ) {
-            (false, false) => b"sc",
-            (true, false) => b"hc",
-            (false, true) => b"scl",
-            (true, true) => b"hcl",
-        },
-    )
+    Ok(match (
+        edition,
+        status & char_flags::HARDCORE != 0,
+        status & char_flags::LADDER != 0,
+    ) {
+        (game_version::CLASSIC, false, false) => b"e1:sc",
+        (game_version::CLASSIC, true, false) => b"e1:hc",
+        (game_version::CLASSIC, false, true) => b"e1:scl",
+        (game_version::CLASSIC, true, true) => b"e1:hcl",
+        (game_version::EXPANSION, false, false) => b"e2:sc",
+        (game_version::EXPANSION, true, false) => b"e2:hc",
+        (game_version::EXPANSION, false, true) => b"e2:scl",
+        (game_version::EXPANSION, true, true) => b"e2:hcl",
+        (game_version::WARLOCK, false, false) => b"sc",
+        (game_version::WARLOCK, true, false) => b"hc",
+        (game_version::WARLOCK, false, true) => b"scl",
+        (game_version::WARLOCK, true, true) => b"hcl",
+        _ => return Err(BAD_IMAGE),
+    })
 }
 
 struct Keys<'a> {
@@ -90,8 +105,21 @@ fn keys<'a>(cv: &'a [u8], character: &[u8], sv: &[u8], stash: &'a [u8]) -> Resul
         .strip_prefix(folded.as_slice())
         .and_then(|s| s.strip_prefix(b":"))
         .ok_or(BAD_KEYS)?;
-    if !matches!(mode, b"sc" | b"hc" | b"scl" | b"hcl")
-        || sv.strip_prefix(b"realmd:stashver:") != Some(suffix)
+    if !matches!(
+        mode,
+        b"sc"
+            | b"hc"
+            | b"scl"
+            | b"hcl"
+            | b"e1:sc"
+            | b"e1:hc"
+            | b"e1:scl"
+            | b"e1:hcl"
+            | b"e2:sc"
+            | b"e2:hc"
+            | b"e2:scl"
+            | b"e2:hcl"
+    ) || sv.strip_prefix(b"realmd:stashver:") != Some(suffix)
     {
         return Err(BAD_KEYS);
     }
