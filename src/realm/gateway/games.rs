@@ -36,6 +36,7 @@ pub(super) struct Selected {
     pub name: String,
     pub level: u8,
     pub flags: u16,
+    pub edition: u8,
     pub max_difficulty: u8,
     pub revision: u64,
     pub terror: Option<[bool; 3]>,
@@ -128,6 +129,7 @@ struct Game {
     ip: Ipv4Addr,
     settings: mc::CreateGame,
     flags: u16,
+    edition: u8,
     difficulty: u8,
     level: u8,
     created: Instant,
@@ -150,6 +152,7 @@ impl Game {
             ip,
             settings: settings.clone(),
             flags: selected.flags,
+            edition: selected.edition,
             difficulty,
             level: selected.level,
             created: Instant::now(),
@@ -169,6 +172,9 @@ impl Game {
             } else {
                 result::JOIN_EXPANSION_TO_CLASSIC
             });
+        }
+        if self.edition != selected.edition {
+            return Err(result::JOIN_WRONG_TYPE);
         }
         if diff & flags::HARDCORE != 0 {
             return Err(result::JOIN_WRONG_TYPE);
@@ -541,21 +547,23 @@ impl Games {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn create(
         &mut self,
         selected: &Selected,
         request: &mc::CreateGame,
     ) -> ms::CreateGame {
-        self.create_with_choice(selected, request, None)
+        self.create_with_choice_and_entitlement(selected, request, None, true)
     }
 
-    pub(super) fn create_with_choice(
+    pub(super) fn create_with_choice_and_entitlement(
         &mut self,
         selected: &Selected,
         request: &mc::CreateGame,
         choice: Option<bool>,
+        rotw_allowed: bool,
     ) -> ms::CreateGame {
-        let (game_token, result) = match self.try_create(selected, request, choice) {
+        let (game_token, result) = match self.try_create(selected, request, choice, rotw_allowed) {
             Ok(id) => (id, result::OK),
             Err(error) => (0, error),
         };
@@ -572,8 +580,10 @@ impl Games {
         selected: &Selected,
         request: &mc::CreateGame,
         choice: Option<bool>,
+        rotw_allowed: bool,
     ) -> Decision<u16> {
-        let (difficulty, body) = create_request(self.namespace, selected, request, choice)?;
+        let (difficulty, body) =
+            create_request(self.namespace, selected, request, choice, rotw_allowed)?;
         self.tick().map_err(|_| DOWN)?;
         if self.find(&request.game_name).is_some() {
             return Err(result::GAME_EXISTS);
@@ -619,11 +629,22 @@ impl Games {
         Err(DOWN)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn join(&mut self, selected: &Selected, request: &mc::JoinGame) -> ms::JoinGame {
-        let (game_token, game_server_ip, result) = match self.try_join(selected, request) {
-            Ok((id, ip)) => (id, Ipv4::from(ip), result::OK),
-            Err(error) => (0, Ipv4::default(), error),
-        };
+        self.join_with_entitlement(selected, request, true)
+    }
+
+    pub(super) fn join_with_entitlement(
+        &mut self,
+        selected: &Selected,
+        request: &mc::JoinGame,
+        rotw_allowed: bool,
+    ) -> ms::JoinGame {
+        let (game_token, game_server_ip, result) =
+            match self.try_join(selected, request, rotw_allowed) {
+                Ok((id, ip)) => (id, Ipv4::from(ip), result::OK),
+                Err(error) => (0, Ipv4::default(), error),
+            };
         ms::JoinGame {
             request_id: request.request_id,
             game_token,
@@ -638,12 +659,20 @@ impl Games {
         &mut self,
         selected: &Selected,
         request: &mc::JoinGame,
+        rotw_allowed: bool,
     ) -> Decision<(u16, Ipv4Addr)> {
         self.tick().map_err(|_| DOWN)?;
         let id = self
             .find(&request.game_name)
             .ok_or(result::JOIN_NO_SUCH_GAME)?;
         let game = &self.games[&id];
+        if matches!(self.namespace, Namespace::Native34)
+            && !rotw_allowed
+            && (selected.edition == d2_save::d2r::game_version::WARLOCK
+                || game.edition == d2_save::d2r::game_version::WARLOCK)
+        {
+            return Err(result::LOGON_FAILED);
+        }
         game.authorize(selected, &request.password)?;
         let owner = selected.identity();
         self.check_seat(id, &owner)?;
@@ -876,7 +905,9 @@ fn create_request(
     selected: &Selected,
     request: &mc::CreateGame,
     choice: Option<bool>,
+    rotw_allowed: bool,
 ) -> Decision<(u8, GsControl)> {
+    use d2_save::d2r::game_version;
     let difficulty = match request.difficulty {
         difficulty::NORMAL => 0,
         difficulty::NIGHTMARE => 1,
@@ -909,14 +940,34 @@ fn create_request(
     }
     let mut items = vec![name.to_vec(), password, description];
     if matches!(namespace, Namespace::Native34) {
-        if selected.flags & flags::EXPANSION == 0 {
-            return Err(result::JOIN_CLASSIC_TO_EXPANSION);
-        }
-        // Both founder fields come from the refreshed selection. Ordinary MCP defaults off.
+        let expansion = selected.flags & flags::EXPANSION != 0;
+        let edition = match selected.edition {
+            game_version::CLASSIC if !expansion => game_version::CLASSIC,
+            game_version::EXPANSION if expansion => game_version::EXPANSION,
+            game_version::WARLOCK if expansion => {
+                if !rotw_allowed {
+                    return Err(result::LOGON_FAILED);
+                }
+                game_version::WARLOCK
+            }
+            _ => return Err(result::LOGON_FAILED),
+        };
+        let tz = if expansion && choice == Some(true) {
+            b"1"
+        } else {
+            b"0"
+        };
+        let edition_str: &[u8] = match edition {
+            game_version::CLASSIC => b"1",
+            game_version::EXPANSION => b"2",
+            _ => b"3",
+        };
+        // Founder fields and edition come from the refreshed selection. Ordinary MCP defaults TZ off.
         items.extend([
             selected.name.as_bytes().to_vec(),
             selected.account.as_bytes().to_vec(),
-            if choice == Some(true) { b"1" } else { b"0" }.to_vec(),
+            tz.to_vec(),
+            edition_str.to_vec(),
         ]);
     }
     let enabled = |flag: u16| u8::from(selected.flags & flag != 0);
@@ -976,6 +1027,7 @@ mod tests {
             account: "Example".into(),
             name: "Hero".into(),
             flags: flags::EXPANSION | flags::LADDER,
+            edition: d2_save::d2r::game_version::WARLOCK,
             level: 48,
             max_difficulty: 1,
             revision: 12,
@@ -1011,7 +1063,7 @@ mod tests {
     fn create_checks_mode_difficulty_and_wire_limits() {
         let mut hero = selected();
         let mut request = create();
-        let (_, body) = create_request(Namespace::Legacy, &hero, &request, None).unwrap();
+        let (_, body) = create_request(Namespace::Legacy, &hero, &request, None, true).unwrap();
         let bytes = encode_gs_control(&ControlPacket {
             packet_type: CREATE,
             seqno: 42,
@@ -1027,38 +1079,38 @@ mod tests {
         assert_eq!(game.difficulty, 1);
         assert_eq!(game.description, b"Caf\xe9");
         hero.flags |= flags::DEAD;
-        assert!(create_request(Namespace::Legacy, &hero, &request, None).is_ok());
+        assert!(create_request(Namespace::Legacy, &hero, &request, None, true).is_ok());
         hero.flags |= flags::HARDCORE;
         assert_eq!(
-            create_request(Namespace::Legacy, &hero, &request, None),
+            create_request(Namespace::Legacy, &hero, &request, None, true),
             Err(result::DEAD_HARDCORE)
         );
         request.difficulty = difficulty::HELL;
         assert_eq!(
-            create_request(Namespace::Legacy, &selected(), &request, None),
+            create_request(Namespace::Legacy, &selected(), &request, None, true),
             Err(result::JOIN_HELL)
         );
         request.difficulty = 0x3000;
-        assert!(create_request(Namespace::Legacy, &selected(), &request, None).is_err());
+        assert!(create_request(Namespace::Legacy, &selected(), &request, None, true).is_err());
         request = create();
         request.max_players = 9;
-        assert!(create_request(Namespace::Legacy, &selected(), &request, None).is_err());
+        assert!(create_request(Namespace::Legacy, &selected(), &request, None, true).is_err());
         request.max_players = 1;
         request.password = "a".repeat(17);
-        assert!(create_request(Namespace::Legacy, &selected(), &request, None).is_err());
+        assert!(create_request(Namespace::Legacy, &selected(), &request, None, true).is_err());
         request.password.clear();
         request.game_name = "bad\0name".into();
-        assert!(create_request(Namespace::Legacy, &selected(), &request, None).is_err());
+        assert!(create_request(Namespace::Legacy, &selected(), &request, None, true).is_err());
     }
 
     #[test]
-    fn only_native_create_appends_the_selected_owner_and_default_zone() {
+    fn only_native_create_appends_the_selected_owner_zone_and_edition() {
         let mut hero = selected();
         let mut request = create();
         request.password = "Secret".into();
         let mut expected = vec![b"Round".to_vec(), b"Secret".to_vec(), b"Caf\xe9".to_vec()];
         for namespace in [Namespace::Legacy, Namespace::Native34] {
-            let (_, body) = create_request(namespace, &hero, &request, None).unwrap();
+            let (_, body) = create_request(namespace, &hero, &request, None, true).unwrap();
             let frame = encode_gs_control(&ControlPacket {
                 packet_type: CREATE,
                 seqno: 42,
@@ -1074,16 +1126,37 @@ mod tests {
             assert_eq!(expansion, 1);
             assert!(tail.terminated);
             if matches!(namespace, Namespace::Native34) {
-                expected.extend([b"Hero".to_vec(), b"Example".to_vec(), b"0".to_vec()]);
+                expected.extend([
+                    b"Hero".to_vec(),
+                    b"Example".to_vec(),
+                    b"0".to_vec(),
+                    b"3".to_vec(),
+                ]);
             }
             assert_eq!(tail.items, expected);
         }
-        hero.flags &= !flags::EXPANSION;
-        assert!(create_request(Namespace::Legacy, &hero, &request, None).is_ok());
+        // Without ROTW_DLC, RotW (edition 3) game creation is refused, while Classic (1)
+        // and Expansion (2) remain allowed on the native realm.
         assert_eq!(
-            create_request(Namespace::Native34, &hero, &request, None),
-            Err(result::JOIN_CLASSIC_TO_EXPANSION)
+            create_request(Namespace::Native34, &hero, &request, None, false),
+            Err(result::LOGON_FAILED)
         );
+        hero.edition = d2_save::d2r::game_version::EXPANSION;
+        let (_, body) = create_request(Namespace::Native34, &hero, &request, None, false).unwrap();
+        let GsControl::CreateGameReq { tail, .. } = body else {
+            panic!()
+        };
+        assert_eq!(tail.items.last().map(Vec::as_slice), Some(b"2".as_slice()));
+
+        hero.flags &= !flags::EXPANSION;
+        hero.edition = d2_save::d2r::game_version::CLASSIC;
+        assert!(create_request(Namespace::Legacy, &hero, &request, None, true).is_ok());
+        let (_, body) = create_request(Namespace::Native34, &hero, &request, None, false).unwrap();
+        let GsControl::CreateGameReq { expansion, tail, .. } = body else {
+            panic!()
+        };
+        assert_eq!(expansion, 0);
+        assert_eq!(tail.items.last().map(Vec::as_slice), Some(b"1".as_slice()));
     }
 
     #[test]
@@ -1091,10 +1164,10 @@ mod tests {
         let mut hero = selected();
         let mut request = create();
         for choice in [Some(false), Some(true)] {
-            assert!(create_request(Namespace::Legacy, &hero, &request, choice).is_err());
+            assert!(create_request(Namespace::Legacy, &hero, &request, choice, true).is_err());
         }
         let native = |hero: &Selected, request: &mc::CreateGame, choice| {
-            create_request(Namespace::Native34, hero, request, choice)
+            create_request(Namespace::Native34, hero, request, choice, true)
         };
         assert!(native(&hero, &request, Some(true)).is_err());
         hero.terror = Some([true, false, true]);
@@ -1127,7 +1200,12 @@ mod tests {
                 assert!(tail.terminated);
                 assert_eq!(
                     &tail.items[3..],
-                    &[b"Hero".to_vec(), b"Example".to_vec(), expected.to_vec()]
+                    &[
+                        b"Hero".to_vec(),
+                        b"Example".to_vec(),
+                        expected.to_vec(),
+                        b"3".to_vec()
+                    ]
                 );
             }
         }

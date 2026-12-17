@@ -15,8 +15,12 @@ use d2_bnet::{
 use super::{bncs, games, lock_games, roster};
 use crate::realm::store::Store;
 
+/// Entitlement bit matching `bnet_crypt_vm::ROTW_DLC`.
+const ROTW_DLC_ENTITLEMENT: u32 = 4;
+
 pub(super) struct Session<'a> {
     profile: roster::Profile<'a>,
+    rotw_enabled: bool,
     lobby: Option<Lobby>,
 }
 
@@ -139,11 +143,34 @@ impl Selection {
 }
 
 impl<'a> Session<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(profile: roster::Profile<'a>) -> Self {
+        Self::with_rotw_enabled(profile, true)
+    }
+
+    pub(super) fn with_rotw_enabled(profile: roster::Profile<'a>, rotw_enabled: bool) -> Self {
         Self {
             profile,
+            rotw_enabled,
             lobby: None,
         }
+    }
+
+    fn account_rotw_allowed(
+        profile: roster::Profile<'_>,
+        rotw_enabled: bool,
+        store: &mut Store,
+        account: &str,
+    ) -> io::Result<bool> {
+        if !rotw_enabled {
+            return Ok(false);
+        }
+        if !matches!(profile, roster::Profile::Native34 { .. }) {
+            return Ok(true);
+        }
+        Ok(store
+            .account_entitlements(account)?
+            .is_none_or(|mask| mask & ROTW_DLC_ENTITLEMENT != 0))
     }
 
     pub(super) fn handle(
@@ -174,6 +201,7 @@ impl<'a> Session<'a> {
 
         let lobby = self.lobby.as_mut().ok_or_else(invalid_request)?;
         let profile = self.profile;
+        let rotw_enabled = self.rotw_enabled;
         let account = &lobby.account;
         let reply: Server = match message {
             Client::Motd(_) => ms::Motd {
@@ -194,8 +222,16 @@ impl<'a> Session<'a> {
                 if !matches!(profile, roster::Profile::Native34 { .. }) {
                     return Ok(Vec::new());
                 }
+                let rotw_allowed =
+                    Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
                 let mut games = lock_games(games)?;
-                Server::TerrorZones(lobby.terror_request(request, store, &mut games, profile)?)
+                Server::TerrorZones(lobby.terror_request(
+                    request,
+                    store,
+                    &mut games,
+                    profile,
+                    rotw_allowed,
+                )?)
             }
             Client::CharacterActs(request)
                 if lobby.listed && request.version == mc::CHARACTER_ACTS_VERSION =>
@@ -218,13 +254,15 @@ impl<'a> Session<'a> {
                 .into()
             }
             Client::CharCreate(request) => {
+                let rotw_allowed =
+                    Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
                 let mut games = lock_games(games)?;
                 let created = if games.name_busy(&request.name)? {
                     ms::CharCreate {
                         result: result::CHAR_EXISTS,
                     }
                 } else {
-                    profile.create(store, account, &request)?
+                    profile.create_with_entitlement(store, account, &request, rotw_allowed)?
                 };
                 if created.result == result::OK {
                     lobby.terror.invalidate();
@@ -271,8 +309,10 @@ impl<'a> Session<'a> {
             | Client::JoinGame(_) => {
                 // Serialize roster mutations with the ownership check and the
                 // backend request, including requests from other connections.
+                let rotw_allowed =
+                    Self::account_rotw_allowed(profile, rotw_enabled, store, account)?;
                 let mut games = lock_games(games)?;
-                return lobby.game(message, store, &mut games, profile);
+                return lobby.game(message, store, &mut games, profile, rotw_allowed);
             }
             Client::CharUpgrade(_) => ms::CharUpgrade {
                 result: result::CHAR_NOT_FOUND,
@@ -299,6 +339,7 @@ impl Lobby {
         store: &mut Store,
         games: &mut games::Games,
         profile: roster::Profile<'_>,
+        rotw_allowed: bool,
     ) -> io::Result<ms::TerrorZones> {
         Ok(match request {
             mc::TerrorZones::Eligibility { nonce } => {
@@ -336,9 +377,13 @@ impl Lobby {
                 // selection, roster refresh or an ambiguous backend timeout must fail.
                 let game = if self.terror.reserve(nonce) && !self.terror.confirmed.is_empty() {
                     match self.refresh(store, profile)? {
-                        Ok(hero) if self.terror.matches(&hero) => {
-                            games.create_with_choice(&hero, &game, Some(enabled))
-                        }
+                        Ok(hero) if self.terror.matches(&hero) => games
+                            .create_with_choice_and_entitlement(
+                                &hero,
+                                &game,
+                                Some(enabled),
+                                rotw_allowed,
+                            ),
                         Ok(_) => refused(result::LOGON_FAILED),
                         Err(error) => refused(error),
                     }
@@ -377,6 +422,7 @@ impl Lobby {
             name: hero.name,
             level: hero.level,
             flags: hero.flags,
+            edition: hero.edition,
             max_difficulty: hero.max_difficulty,
         }))
     }
@@ -387,6 +433,7 @@ impl Lobby {
         store: &mut Store,
         games: &mut games::Games,
         profile: roster::Profile<'_>,
+        rotw_allowed: bool,
     ) -> io::Result<Vec<Server>> {
         let selected = self.refresh(store, profile)?;
         let reply: Server = match message {
@@ -412,7 +459,12 @@ impl Lobby {
             }
             .into(),
             Client::CreateGame(request) => match selected {
-                Ok(hero) => games.create(&hero, &request),
+                Ok(hero) => games.create_with_choice_and_entitlement(
+                    &hero,
+                    &request,
+                    None,
+                    rotw_allowed,
+                ),
                 Err(result) => ms::CreateGame {
                     request_id: request.request_id,
                     result,
@@ -422,7 +474,7 @@ impl Lobby {
             .into(),
             Client::JoinGame(request) => match selected {
                 Ok(hero) => {
-                    let reply = games.join(&hero, &request);
+                    let reply = games.join_with_entitlement(&hero, &request, rotw_allowed);
                     if reply.result == result::OK {
                         self.selection
                             .as_mut()
@@ -583,6 +635,31 @@ mod tests {
                 Server::TerrorZones(ms::TerrorZones::Create { nonce: 4, game })
                     if game.request_id == 731 && game.game_token == 0 && game.result != result::OK));
         }
+
+        // Verified store entitlements gate ROTW_DLC per account on Native34.
+        peer.store.set_account_entitlements("Owner", 1).unwrap();
+        assert!(!Session::account_rotw_allowed(
+            peer.session.profile,
+            true,
+            &mut peer.store,
+            "Owner",
+        )
+        .unwrap());
+        peer.store.set_account_entitlements("Owner", 1 | 4).unwrap();
+        assert!(Session::account_rotw_allowed(
+            peer.session.profile,
+            true,
+            &mut peer.store,
+            "Owner",
+        )
+        .unwrap());
+        assert!(!Session::account_rotw_allowed(
+            peer.session.profile,
+            false,
+            &mut peer.store,
+            "Owner",
+        )
+        .unwrap());
     }
 
     #[test]
@@ -625,6 +702,7 @@ mod tests {
             account: "Owner".into(),
             level: 80,
             flags: mc::char_flags::EXPANSION,
+            edition: d2_save::d2r::game_version::WARLOCK,
             max_difficulty: 2,
             revision: 9,
             terror: Some([true, false, true]),
@@ -665,7 +743,7 @@ mod tests {
         // before game creation must use the native inspector.
         peer.session.profile = roster::Profile::Native34 {
             inspect: &|_| None,
-            starter: Some(&|_, _| None),
+            starter: Some(&|_, _, _| None),
             encode_d2r: Some(d2_bnet::statstring::encode_character_d2r),
         };
         peer.games = Mutex::new(games::Games::for_namespace(

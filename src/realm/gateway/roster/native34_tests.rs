@@ -31,7 +31,7 @@ fn request(name: &str, class: u32) -> mc::CharCreate {
     }
 }
 
-fn fixture(request: &mc::CharCreate) -> D2rSave {
+fn fixture_with_edition(request: &mc::CharCreate, edition: u8) -> D2rSave {
     let mut save = D2rSave::default();
     let mut blank = [0; 403];
     blank[..4].copy_from_slice(&MAGIC);
@@ -41,7 +41,7 @@ fn fixture(request: &mc::CharCreate) -> D2rSave {
     let HeaderLadder::LadderV104(ladder) = &mut h.ladder else {
         panic!()
     };
-    ladder.game_version = game_version::WARLOCK;
+    ladder.game_version = edition;
     h.class = request.character_class as u8;
     h.status = (request.flags & !char_flags::EXPANSION) as u8;
     h.stats = 16;
@@ -77,32 +77,42 @@ fn fixture(request: &mc::CharCreate) -> D2rSave {
         ..Default::default()
     });
     save.skills.ranks = vec![0; 30];
-    save.items.tail = Some(ExpansionTail {
-        demon: Some(DemonSection {
-            section_version: 1,
+    if edition != game_version::CLASSIC {
+        save.items.tail = Some(ExpansionTail {
+            demon: (edition == game_version::WARLOCK).then(|| DemonSection {
+                section_version: 1,
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
-        ..Default::default()
-    });
+        });
+    }
     save
 }
 
-fn factory(request: &mc::CharCreate, _: u32) -> Option<Vec<u8>> {
-    fixture(request).encode_native(&Empty).ok()
+fn fixture(request: &mc::CharCreate) -> D2rSave {
+    fixture_with_edition(request, game_version::WARLOCK)
+}
+
+fn factory(request: &mc::CharCreate, edition: u8, _: u32) -> Option<Vec<u8>> {
+    fixture_with_edition(request, edition)
+        .encode_native(&Empty)
+        .ok()
 }
 
 fn inspect(bytes: &[u8]) -> Option<Inspected> {
     let save = D2rSave::parse_native(bytes, &Empty).ok()?;
     let h = &save.head.header;
+    let expansion = save.game_version() != game_version::CLASSIC;
+    let acts = if expansion { 5 } else { 4 };
     Some(Inspected {
         version: save.version(),
         edition: save.game_version(),
         name: save.name(),
         class: save.class(),
         level: save.level(),
-        flags: u16::from(h.status) | char_flags::EXPANSION,
+        flags: u16::from(h.status) | if expansion { char_flags::EXPANSION } else { 0 },
         progression: h.progression,
-        max_difficulty: (h.progression / 5).min(2),
+        max_difficulty: (h.progression / acts).min(2),
         act: confirmed_act(&h.town),
         appearance: *h.component.first_chunk()?,
         colors: *h.comp_color.first_chunk()?,
@@ -138,11 +148,31 @@ fn native_creation_requires_expansion_supported_class_and_verified_starter() {
             result::CHAR_INVALID_NAME
         );
     };
-    for (class, flags) in [(0, 0), (7, 0), (8, 32), (u32::MAX, 32), (1, 40), (1, 0x120)] {
+    for (class, flags) in [(5, 0), (7, 0), (8, 32), (u32::MAX, 32), (1, 40), (1, 0x120)] {
         let mut req = request("River", class);
         req.flags = flags;
         reject(profile, &mut store, &req);
     }
+    // Classic (edition 1) classes 0..=4 without EXPANSION are accepted on Native34.
+    let classic_req = mc::CharCreate {
+        name: "Classic".into(),
+        character_class: 4,
+        flags: 0,
+    };
+    assert_eq!(
+        profile.target_edition(&classic_req, false),
+        Some(game_version::CLASSIC)
+    );
+    assert!(profile.starter_image(&classic_req, game_version::CLASSIC, 1).is_some());
+    // Without ROTW_DLC, Warlock (class 7) is refused and Expansion creates edition 2.
+    assert_eq!(
+        profile.target_edition(&request("River", 7), false),
+        None
+    );
+    assert_eq!(
+        profile.target_edition(&request("River", 6), false),
+        Some(game_version::EXPANSION)
+    );
     let req = request("River", 7);
     reject(Profile::Legacy, &mut store, &req);
     reject(native(None), &mut store, &req);
@@ -152,14 +182,14 @@ fn native_creation_requires_expansion_supported_class_and_verified_starter() {
         encode_character(&wrong, count)
     };
     reject(native(Some(wrong_encoder)), &mut store, &req);
-    let wrong_class = |_: &mc::CharCreate, _: u32| factory(&request("River", 6), 0);
-    let wrong_name = |_: &mc::CharCreate, _: u32| factory(&request("Other", 7), 0);
-    let wrong_flags = |req: &mc::CharCreate, _: u32| {
-        let mut save = fixture(req);
+    let wrong_class = |_: &mc::CharCreate, ed, _: u32| factory(&request("River", 6), ed, 0);
+    let wrong_name = |_: &mc::CharCreate, ed, _: u32| factory(&request("Other", 7), ed, 0);
+    let wrong_flags = |req: &mc::CharCreate, ed, _: u32| {
+        let mut save = fixture_with_edition(req, ed);
         save.head.header.status |= char_flags::HARDCORE as u8;
         save.encode_native(&Empty).ok()
     };
-    let failed = |_: &mc::CharCreate, _: u32| None::<Vec<u8>>;
+    let failed = |_: &mc::CharCreate, _: u8, _: u32| None::<Vec<u8>>;
     let factories: [Option<&Starter<'_>>; 5] = [
         None,
         Some(&failed),
@@ -182,8 +212,8 @@ fn native_creation_requires_expansion_supported_class_and_verified_starter() {
         let req = request("River", class);
         assert!(profile.accepts(&req));
         assert_eq!(
-            profile.starter_image(&req, 1).unwrap(),
-            factory(&req, 1).unwrap()
+            profile.starter_image(&req, game_version::WARLOCK, 1).unwrap(),
+            factory(&req, game_version::WARLOCK, 1).unwrap()
         );
     }
 }
@@ -305,6 +335,18 @@ fn native_inspection_rejects_bad_envelopes_wrong_editions_and_inconsistent_rows(
     ladder.game_version = game_version::EXPANSION;
     other.items.tail.as_mut().unwrap().demon = None;
     save.bytes = other.encode_native(&Empty).unwrap();
+    // Valid Expansion (edition 2) character is accepted with edition 2.
+    assert_eq!(
+        profile.read_character("River", &save).unwrap().edition,
+        game_version::EXPANSION
+    );
+    // Warlock (class 7) patched into an Expansion (edition 2) image is rejected.
+    let mut head = dh::D2rHead::read(&mut dh::Reader::new(&save.bytes), &dh::Params {}).unwrap();
+    head.header.class = native34::WARLOCK;
+    let mut patched = head.encode();
+    let sum = checksum(&patched);
+    patched[12..16].copy_from_slice(&sum.to_le_bytes());
+    save.bytes = patched;
     assert!(profile.read_character("River", &save).is_none());
     save.bytes = starter(&req, 0);
     assert!(profile.read_character("River", &save).is_none());
@@ -322,7 +364,7 @@ fn native_inspection_rejects_bad_envelopes_wrong_editions_and_inconsistent_rows(
 #[test]
 fn native_roster_checks_length_before_inspection() {
     // The synthetic tail exercises framing, not table-dependent validation.
-    let mut image = factory(&request("River", 1), 0).unwrap();
+    let mut image = factory(&request("River", 1), game_version::WARLOCK, 0).unwrap();
     let row = inspect(&image).unwrap();
     for len in [1_048_575usize, 1_048_576] {
         image.resize(len, 0);
@@ -363,7 +405,7 @@ fn native_roster_preserves_ownership_profile_and_revision_fences() -> io::Result
         result::OK
     );
     let original = store.load_character(b"Owner", b"River")?.unwrap();
-    assert_eq!(original.bytes, factory(&req, 0).unwrap());
+    assert_eq!(original.bytes, factory(&req, game_version::WARLOCK, 0).unwrap());
     for (p, account) in [
         (profile, "Other"),
         (native(None), "Owner"),
@@ -420,6 +462,7 @@ fn native_roster_preserves_ownership_profile_and_revision_fences() -> io::Result
     );
     assert_eq!((summary.appearance[0], summary.colors[0]), (7, 2));
     assert!(summary.expansion() && summary.ladder());
+    assert_ne!(summary.flags & native34::FLAG_ROTW, 0);
     let old = profile.list(&mut store, "Owner", &mc::CharList { requested: 1 })?;
     assert_eq!(old.characters[0].statstring, entry.statstring);
     assert!(!store.change_roster(
@@ -453,5 +496,64 @@ fn native_roster_preserves_ownership_profile_and_revision_fences() -> io::Result
     let replacement = profile.logon(&mut store, "Other", &select)?.1.unwrap();
     assert_eq!(replacement.native_terror_difficulties(), Some([false; 3]));
     assert!(profile.logon(&mut store, "Owner", &select)?.1.is_none());
+    Ok(())
+}
+
+#[test]
+fn native_charlist2_statstring_distinguishes_all_three_editions() -> io::Result<()> {
+    let service = crate::native::test_service_for(Namespace::Native34);
+    let mut store = Store::for_namespace(service.address(), Namespace::Native34);
+    let profile = native(Some(fixture_encoder));
+
+    let classic_req = mc::CharCreate {
+        name: "ClassicOne".into(),
+        character_class: 1,
+        flags: 0,
+    };
+    let expansion_req = mc::CharCreate {
+        name: "ExpanTwo".into(),
+        character_class: 1,
+        flags: char_flags::EXPANSION,
+    };
+    let rotw_req = mc::CharCreate {
+        name: "RotwThree".into(),
+        character_class: 1,
+        flags: char_flags::EXPANSION,
+    };
+    assert_eq!(
+        profile
+            .create_with_entitlement(&mut store, "Owner", &classic_req, false)?
+            .result,
+        result::OK
+    );
+    assert_eq!(
+        profile
+            .create_with_entitlement(&mut store, "Owner", &expansion_req, false)?
+            .result,
+        result::OK
+    );
+    assert_eq!(
+        profile
+            .create_with_entitlement(&mut store, "Owner", &rotw_req, true)?
+            .result,
+        result::OK
+    );
+
+    let list = profile.list2(&mut store, "Owner", &mc::CharList2 { requested: 8 })?;
+    assert_eq!(list.total, 3);
+    let by_name = |name: &str| {
+        let entry = list
+            .characters
+            .iter()
+            .find(|c| c.name == name)
+            .expect("listed character");
+        parse_character(entry.statstring.as_slice()).expect("valid statstring")
+    };
+    let s1 = by_name("ClassicOne");
+    let s2 = by_name("ExpanTwo");
+    let s3 = by_name("RotwThree");
+    assert!(!s1.expansion() && (s1.flags & native34::FLAG_ROTW == 0));
+    assert!(s2.expansion() && (s2.flags & native34::FLAG_ROTW == 0));
+    assert!(s3.expansion() && (s3.flags & native34::FLAG_ROTW != 0));
     Ok(())
 }

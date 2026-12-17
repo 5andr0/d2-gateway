@@ -30,8 +30,9 @@ use crate::realm::{
 const NEW: u8 = 1;
 const MODES: u16 = char_flags::HARDCORE | char_flags::EXPANSION | char_flags::LADDER;
 
-/// The server supplies a complete save or declines creation. The timestamp is Unix seconds.
-pub(in crate::realm) type Starter<'a> = dyn Fn(&mc::CharCreate, u32) -> Option<Vec<u8>> + Sync + 'a;
+/// The server supplies a complete save for `(request, edition, now)` or declines creation.
+pub(in crate::realm) type Starter<'a> =
+    dyn Fn(&mc::CharCreate, u8, u32) -> Option<Vec<u8>> + Sync + 'a;
 
 /// Successful table-aware inspection of the exact bytes supplied by the gateway.
 #[derive(Clone, Debug)]
@@ -70,6 +71,7 @@ pub(super) struct Character {
     pub(super) name: String,
     pub(super) level: u8,
     pub(super) flags: u16,
+    pub(super) edition: u8,
     pub(super) max_difficulty: u8,
     pub(super) act: Option<u8>,
     pub(super) revision: u64,
@@ -152,10 +154,16 @@ fn character(name: &str, save: &LoadedCharacter) -> Option<Character> {
     } else {
         4
     };
+    let edition = if flags & char_flags::EXPANSION != 0 {
+        d2_save::d2r::game_version::EXPANSION
+    } else {
+        d2_save::d2r::game_version::CLASSIC
+    };
     Some(Character {
         name: name.into(),
         level,
         flags,
+        edition,
         max_difficulty: (header.progression / acts).min(2),
         act: confirmed_act(&header.saved_acts),
         revision: save.version,
@@ -223,29 +231,50 @@ pub(super) fn list(
 }
 
 impl Profile<'_> {
-    fn accepts(self, request: &mc::CharCreate) -> bool {
+    fn target_edition(self, request: &mc::CharCreate, rotw_allowed: bool) -> Option<u8> {
+        use d2_save::d2r::game_version;
         match self {
-            Self::Legacy => valid_class(request.character_class, request.flags),
+            Self::Legacy => valid_class(request.character_class, request.flags).then_some(
+                if request.flags & char_flags::EXPANSION != 0 {
+                    game_version::EXPANSION
+                } else {
+                    game_version::CLASSIC
+                },
+            ),
             Self::Native34 { encode_d2r, .. } => {
-                request.flags & char_flags::EXPANSION != 0
-                    && (request.character_class <= class::ASSASSIN
+                if request.flags & char_flags::EXPANSION == 0 {
+                    (request.character_class <= class::BARBARIAN).then_some(game_version::CLASSIC)
+                } else if rotw_allowed {
+                    (request.character_class <= class::ASSASSIN
                         || (encode_d2r.is_some()
                             && request.character_class == u32::from(native34::WARLOCK)))
+                    .then_some(game_version::WARLOCK)
+                } else {
+                    // Without ROTW_DLC, Warlock and RotW character creation are refused;
+                    // Expansion (edition 2) characters for classes 0..=6 remain allowed.
+                    (request.character_class <= class::ASSASSIN).then_some(game_version::EXPANSION)
+                }
             }
         }
     }
 
-    fn starter_image(self, request: &mc::CharCreate, now: u32) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    fn accepts(self, request: &mc::CharCreate) -> bool {
+        self.target_edition(request, true).is_some()
+    }
+
+    fn starter_image(self, request: &mc::CharCreate, edition: u8, now: u32) -> Option<Vec<u8>> {
         match self {
             Self::Legacy => Some(starter(request, now)),
             Self::Native34 { starter, .. } => {
                 let image = LoadedCharacter {
-                    bytes: (starter?)(request, now)?,
+                    bytes: (starter?)(request, edition, now)?,
                     version: 0,
                 };
                 let hero = self.read_character(&request.name, &image)?;
                 (u32::from(hero.summary.class) == request.character_class
                     && hero.flags == request.flags
+                    && hero.edition == edition
                     && hero.level == 1
                     && hero.summary.title_progression() == 0
                     && hero.max_difficulty == 0
@@ -266,15 +295,30 @@ impl Profile<'_> {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn create(
         self,
         store: &mut Store,
         account: &str,
         request: &mc::CharCreate,
     ) -> io::Result<ms::CharCreate> {
+        self.create_with_entitlement(store, account, request, true)
+    }
+
+    pub(super) fn create_with_entitlement(
+        self,
+        store: &mut Store,
+        account: &str,
+        request: &mc::CharCreate,
+        rotw_allowed: bool,
+    ) -> io::Result<ms::CharCreate> {
+        let Some(edition) = self.target_edition(request, rotw_allowed) else {
+            return Ok(ms::CharCreate {
+                result: result::CHAR_INVALID_NAME,
+            });
+        };
         if !valid_identity(account.as_bytes(), request.name.as_bytes())
             || request.flags & !MODES != 0
-            || !self.accepts(request)
         {
             return Ok(ms::CharCreate {
                 result: result::CHAR_INVALID_NAME,
@@ -284,7 +328,7 @@ impl Profile<'_> {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let now = u32::try_from(now.as_secs()).map_err(io::Error::other)?;
-        let Some(image) = self.starter_image(request, now) else {
+        let Some(image) = self.starter_image(request, edition, now) else {
             return Ok(ms::CharCreate {
                 result: result::CHAR_INVALID_NAME,
             });

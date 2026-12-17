@@ -200,12 +200,12 @@ dependencies = [
 [[package]]
 name = "d2-bits"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=01992c5a5855b657fc6d92cd20f0ac282c3d9b37#01992c5a5855b657fc6d92cd20f0ac282c3d9b37"
+source = "git+https://github.com/5andr0/d2-proto?rev=749f382211ea3941b55942fc2a2bea5e47cd0190#749f382211ea3941b55942fc2a2bea5e47cd0190"
 
 [[package]]
 name = "d2-bnet"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=01992c5a5855b657fc6d92cd20f0ac282c3d9b37#01992c5a5855b657fc6d92cd20f0ac282c3d9b37"
+source = "git+https://github.com/5andr0/d2-proto?rev=749f382211ea3941b55942fc2a2bea5e47cd0190#749f382211ea3941b55942fc2a2bea5e47cd0190"
 dependencies = [
  "d2-bits",
 ]
@@ -233,7 +233,7 @@ dependencies = [
 [[package]]
 name = "d2-gs"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=01992c5a5855b657fc6d92cd20f0ac282c3d9b37#01992c5a5855b657fc6d92cd20f0ac282c3d9b37"
+source = "git+https://github.com/5andr0/d2-proto?rev=749f382211ea3941b55942fc2a2bea5e47cd0190#749f382211ea3941b55942fc2a2bea5e47cd0190"
 dependencies = [
  "crc32fast",
  "d2-bits",
@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "d2-items"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=01992c5a5855b657fc6d92cd20f0ac282c3d9b37#01992c5a5855b657fc6d92cd20f0ac282c3d9b37"
+source = "git+https://github.com/5andr0/d2-proto?rev=749f382211ea3941b55942fc2a2bea5e47cd0190#749f382211ea3941b55942fc2a2bea5e47cd0190"
 dependencies = [
  "d2-bits",
  "d2-tables",
@@ -254,7 +254,7 @@ dependencies = [
 [[package]]
 name = "d2-mpq"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=01992c5a5855b657fc6d92cd20f0ac282c3d9b37#01992c5a5855b657fc6d92cd20f0ac282c3d9b37"
+source = "git+https://github.com/5andr0/d2-proto?rev=749f382211ea3941b55942fc2a2bea5e47cd0190#749f382211ea3941b55942fc2a2bea5e47cd0190"
 dependencies = [
  "flate2",
 ]
@@ -262,7 +262,7 @@ dependencies = [
 [[package]]
 name = "d2-realm"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=01992c5a5855b657fc6d92cd20f0ac282c3d9b37#01992c5a5855b657fc6d92cd20f0ac282c3d9b37"
+source = "git+https://github.com/5andr0/d2-proto?rev=749f382211ea3941b55942fc2a2bea5e47cd0190#749f382211ea3941b55942fc2a2bea5e47cd0190"
 dependencies = [
  "d2-bits",
 ]
@@ -270,7 +270,7 @@ dependencies = [
 [[package]]
 name = "d2-save"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=01992c5a5855b657fc6d92cd20f0ac282c3d9b37#01992c5a5855b657fc6d92cd20f0ac282c3d9b37"
+source = "git+https://github.com/5andr0/d2-proto?rev=749f382211ea3941b55942fc2a2bea5e47cd0190#749f382211ea3941b55942fc2a2bea5e47cd0190"
 dependencies = [
  "d2-bits",
  "d2-items",
@@ -280,7 +280,7 @@ dependencies = [
 [[package]]
 name = "d2-tables"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=01992c5a5855b657fc6d92cd20f0ac282c3d9b37#01992c5a5855b657fc6d92cd20f0ac282c3d9b37"
+source = "git+https://github.com/5andr0/d2-proto?rev=749f382211ea3941b55942fc2a2bea5e47cd0190#749f382211ea3941b55942fc2a2bea5e47cd0190"
 dependencies = [
  "d2-bits",
  "d2-mpq",

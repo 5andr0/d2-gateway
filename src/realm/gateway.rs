@@ -30,6 +30,7 @@ const INCOMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Config {
     pub(crate) characters: Option<Arc<characters::Provider>>,
+    pub rotw_enabled: bool,
     pub bind: SocketAddrV4,
     pub mcp_bind: SocketAddrV4,
     pub store_addr: SocketAddr,
@@ -84,6 +85,7 @@ impl Config {
 struct Gateway {
     namespace: Namespace,
     characters: Option<Arc<characters::Provider>>,
+    rotw_enabled: bool,
     store_addr: SocketAddr,
     realm: String,
     mcp: SocketAddrV4,
@@ -118,8 +120,8 @@ impl Gateway {
         let (inspect, starter);
         let profile = if let Some(provider) = self.characters.as_deref() {
             inspect = move |bytes: &[u8]| provider.inspect(bytes);
-            starter = move |request: &d2_bnet::mcp_client::CharCreate, unix| {
-                provider.starter(request, unix)
+            starter = move |request: &d2_bnet::mcp_client::CharCreate, edition, unix| {
+                provider.starter(request, edition, unix)
             };
             roster::Profile::Native34 {
                 inspect: &inspect,
@@ -129,7 +131,7 @@ impl Gateway {
         } else {
             roster::Profile::Legacy
         };
-        let mut mcp = mcp::Session::new(profile);
+        let mut mcp = mcp::Session::with_rotw_enabled(profile, self.rotw_enabled);
         let mut pending = Vec::new();
         let mut block = [0; 4096];
         let mut selector = true;
@@ -272,6 +274,7 @@ pub fn serve(config: Config, stop: StopHandle) -> io::Result<()> {
     let shared = Arc::new(Gateway {
         namespace: config.namespace(),
         characters: config.characters,
+        rotw_enabled: config.rotw_enabled,
         store_addr: config.store_addr,
         realm: config.realm,
         mcp: address,

@@ -110,6 +110,7 @@ fn persistent(key: &[u8]) -> bool {
         || key.starts_with(b"realmd:charowner:")
         || key.starts_with(b"realmd:char:")
         || key.starts_with(b"realmd:charver:")
+        || key.starts_with(b"realmd:entitlements:")
         || key.starts_with(b"realmd:soj:")
 }
 

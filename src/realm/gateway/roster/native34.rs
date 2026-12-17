@@ -11,6 +11,11 @@ use d2_save::{
 
 const VERSION_34: u32 = 105;
 pub(super) const WARLOCK: u8 = 7;
+/// Native 3.4 statstring flag (bit 13 of the 14-bit `CharacterSummary.flags`) marking Reign of the
+/// Warlock (edition 3) characters on `CHARLIST2` so clients distinguish edition 2 (Expansion,
+/// `FLAG_EXPANSION` without `FLAG_ROTW`) from edition 3 (RotW, `FLAG_EXPANSION | FLAG_ROTW`)
+/// without altering 1.14d legacy realms.
+pub(super) const FLAG_ROTW: u16 = 0x2000;
 
 pub(super) fn character(
     name: &str,
@@ -30,11 +35,16 @@ pub(super) fn character(
         return None;
     };
     let (saved_name, padding) = h.preview_name.split_at_checked(name.len())?;
+    let max_class = match ladder.game_version {
+        game_version::CLASSIC => 4,
+        game_version::EXPANSION => 6,
+        game_version::WARLOCK => WARLOCK,
+        _ => return None,
+    };
     if h.version != VERSION_34
         || h.size as usize != bytes.len()
         || h.checksum != checksum(bytes)
-        || ladder.game_version != game_version::WARLOCK
-        || h.class > WARLOCK
+        || h.class > max_class
         || (h.class == WARLOCK && encode_d2r.is_none())
         || !(1..=99).contains(&h.level)
         || !saved_name.eq_ignore_ascii_case(name.as_bytes())
@@ -44,7 +54,9 @@ pub(super) fn character(
     }
 
     // From version 104 the edition determines expansion, independent of status bit 5.
-    let flags = char_flags::EXPANSION | (u16::from(h.status) & (MODES | char_flags::DEAD));
+    let expansion = ladder.game_version != game_version::CLASSIC;
+    let flags = (if expansion { char_flags::EXPANSION } else { 0 })
+        | (u16::from(h.status) & (MODES | char_flags::DEAD));
     let row = inspect(bytes)?;
     if row.version != h.version
         || row.edition != ladder.game_version
@@ -58,10 +70,11 @@ pub(super) fn character(
     {
         return None;
     }
+    let rotw_flag = if row.edition == game_version::WARLOCK { FLAG_ROTW } else { 0 };
     let summary = CharacterSummary {
         class: row.class,
         level: row.level,
-        flags: row.flags | (u16::from(row.progression) << 8),
+        flags: row.flags | rotw_flag | (u16::from(row.progression) << 8),
         appearance: row.appearance,
         colors: row.colors,
         ..CharacterSummary::default()
@@ -69,17 +82,19 @@ pub(super) fn character(
     // A missing or incompatible encoder must never leave a newly created
     // character unlistable or allow a hidden class to log on by name.
     statstring(&summary, 1, encode_d2r).ok()?;
-    // A5Q6 completed or finished previously, independently in each bank.
+    // A5Q6 completed or finished previously, independently in each bank (expansion editions only).
     // The head reader consumes exactly three records of 48 words each.
-    let native_baal = std::array::from_fn(|i| head.quests.records[i].words[40] & 0x8001 != 0);
+    let native_baal = expansion
+        .then(|| std::array::from_fn(|i| head.quests.records[i].words[40] & 0x8001 != 0));
     Some(Character {
         name: name.into(),
         level: row.level,
         flags: row.flags,
+        edition: row.edition,
         max_difficulty: row.max_difficulty,
         act: row.act,
         revision: save.version,
-        native_baal: Some(native_baal),
+        native_baal,
         summary,
     })
 }

@@ -30,6 +30,7 @@ Host the account and realm lobby. Point serve-realm at the loopback store.
   3.4 capabilities: realm-terror-zones-v1 shared-stash-v1
   --server-exe PATH     Character service executable (required for 3.4 only)
   --data-dir PATH       Installed server data (required for 3.4 only)
+  --no-rotw             Refuse Reign of the Warlock characters and games on a 3.4 realm
   --database PATH       Store accounts and saves in a local redb file
   --postgres            Store accounts and saves in PostgreSQL
   --db-host HOST        PostgreSQL hostname or IP address (required with --postgres)
@@ -99,6 +100,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
     let mut profile = None;
     let mut server_exe = None;
     let mut data_dir = None;
+    let mut rotw_enabled = true;
     let mut database = None;
     let mut postgres = false;
     let mut host = None;
@@ -132,6 +134,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
             "--profile" => set_once(&mut profile, value()?, flag)?,
             "--server-exe" => set_once(&mut server_exe, PathBuf::from(raw_value()?), flag)?,
             "--data-dir" => set_once(&mut data_dir, PathBuf::from(raw_value()?), flag)?,
+            "--no-rotw" => rotw_enabled = false,
             "--database" => set_once(&mut database, PathBuf::from(raw_value()?), flag)?,
             "--postgres" if postgres => return Err("duplicate --postgres".into()),
             "--postgres" => postgres = true,
@@ -216,6 +219,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn E
     };
     let config = Config {
         characters,
+        rotw_enabled,
         bind,
         mcp_bind,
         store_addr: store_bind.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 6380))),

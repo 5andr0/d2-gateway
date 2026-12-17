@@ -48,11 +48,11 @@ impl Provider {
         decode_inspection(&reply)
     }
 
-    pub(crate) fn starter(&self, create: &CharCreate, _unix: u32) -> Option<Vec<u8>> {
+    pub(crate) fn starter(&self, create: &CharCreate, edition: u8, _unix: u32) -> Option<Vec<u8>> {
         // The helper assigns the creation time. Never patch its sealed image.
-        let request = create_request(create)?;
+        let request = create_request(create, edition)?;
         let bytes = self.run("create-realm-character", &request, SAVE_LIMIT - 1)?;
-        starter_image(create, bytes)
+        starter_image(create, edition, bytes)
     }
 
     fn command(&self, operation: &str) -> Option<Command> {
@@ -95,6 +95,22 @@ impl Provider {
     }
 }
 
+fn valid_edition(edition: u8) -> bool {
+    matches!(
+        edition,
+        game_version::CLASSIC | game_version::EXPANSION | game_version::WARLOCK
+    )
+}
+
+fn max_class_for_edition(edition: u8) -> Option<u8> {
+    match edition {
+        game_version::CLASSIC => Some(4),
+        game_version::EXPANSION => Some(6),
+        game_version::WARLOCK => Some(7),
+        _ => None,
+    }
+}
+
 fn native_header(bytes: &[u8]) -> Option<Header> {
     if !Namespace::Native34.save_lengths().contains(&bytes.len()) {
         return None;
@@ -106,17 +122,21 @@ fn native_header(bytes: &[u8]) -> Option<Header> {
         return None;
     };
     (header.version == 105
-        && ladder.game_version == game_version::WARLOCK
+        && valid_edition(ladder.game_version)
         && header.size as usize == bytes.len()
         && header.checksum == checksum(bytes))
     .then_some(header)
 }
 
-fn starter_image(create: &CharCreate, bytes: Vec<u8>) -> Option<Vec<u8>> {
+fn starter_image(create: &CharCreate, edition: u8, bytes: Vec<u8>) -> Option<Vec<u8>> {
     let header = native_header(&bytes)?;
+    let HeaderLadder::LadderV104(ladder) = &header.ladder else {
+        return None;
+    };
     let padding = header.preview_name.strip_prefix(create.name.as_bytes())?;
     let mask = char_flags::HARDCORE | char_flags::LADDER | char_flags::DEAD;
-    (padding.iter().all(|&b| b == 0)
+    (ladder.game_version == edition
+        && padding.iter().all(|&b| b == 0)
         && u32::from(header.class) == create.character_class
         && header.level == 1
         && header.progression == 0
@@ -124,10 +144,13 @@ fn starter_image(create: &CharCreate, bytes: Vec<u8>) -> Option<Vec<u8>> {
         .then_some(bytes)
 }
 
-fn create_request(create: &CharCreate) -> Option<Vec<u8>> {
+fn create_request(create: &CharCreate, edition: u8) -> Option<Vec<u8>> {
+    let max_class = max_class_for_edition(edition)?;
+    let expansion = edition != game_version::CLASSIC;
     if !(1..=15).contains(&create.name.len())
-        || create.character_class > 7
+        || create.character_class > u32::from(max_class)
         || create.flags & !MODES != 0
+        || (create.flags & char_flags::EXPANSION != 0) != expansion
     {
         return None;
     }
@@ -136,6 +159,7 @@ fn create_request(create: &CharCreate) -> Option<Vec<u8>> {
         "class": create.character_class,
         "hardcore": create.flags & char_flags::HARDCORE != 0,
         "ladder": create.flags & char_flags::LADDER != 0,
+        "edition": edition,
     }))
     .ok()
 }
@@ -155,13 +179,14 @@ fn decode_inspection(bytes: &[u8]) -> Option<Inspected> {
         appearance: from_value(fields.remove("appearance")?).ok()?,
         colors: from_value(fields.remove("colors")?).ok()?,
     };
+    let max_class = max_class_for_edition(inspected.edition)?;
+    let expansion = inspected.edition != game_version::CLASSIC;
     (inspected.version == 105
-        && inspected.edition == game_version::WARLOCK
         && (1..=15).contains(&inspected.name.len())
-        && inspected.class <= 7
+        && inspected.class <= max_class
         && (1..=99).contains(&inspected.level)
         && inspected.flags & !(MODES | char_flags::DEAD) == 0
-        && inspected.flags & char_flags::EXPANSION != 0
+        && (inspected.flags & char_flags::EXPANSION != 0) == expansion
         && inspected.max_difficulty <= 2
         && inspected.act.is_none_or(|act| act <= 4))
     .then_some(inspected)
@@ -293,18 +318,40 @@ mod tests {
                 create.flags = char_flags::EXPANSION
                     | if hardcore { char_flags::HARDCORE } else { 0 }
                     | if ladder { char_flags::LADDER } else { 0 };
-                let bytes = create_request(&create).unwrap();
+                let bytes = create_request(&create, game_version::WARLOCK).unwrap();
                 assert_eq!(
                     serde_json::from_slice::<Value>(&bytes).unwrap(),
-                    json!({"name":"River","class":7,"hardcore":hardcore,"ladder":ladder})
+                    json!({"name":"River","class":7,"hardcore":hardcore,"ladder":ladder,"edition":3})
                 );
             }
         }
+        // Classic (1) and Expansion (2) requests validate their edition and class ceilings.
+        let classic = CharCreate {
+            name: "Classic".into(),
+            character_class: 4,
+            flags: 0,
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&create_request(&classic, game_version::CLASSIC).unwrap()).unwrap(),
+            json!({"name":"Classic","class":4,"hardcore":false,"ladder":false,"edition":1})
+        );
+        assert!(create_request(&classic, game_version::EXPANSION).is_none());
+        let exp = CharCreate {
+            name: "ExpHero".into(),
+            character_class: 6,
+            flags: char_flags::EXPANSION,
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&create_request(&exp, game_version::EXPANSION).unwrap()).unwrap(),
+            json!({"name":"ExpHero","class":6,"hardcore":false,"ladder":false,"edition":2})
+        );
+        // Warlock (class 7) cannot be created in Expansion (edition 2).
+        assert!(create_request(&create, game_version::EXPANSION).is_none());
         create.flags |= char_flags::DEAD;
-        assert!(create_request(&create).is_none());
+        assert!(create_request(&create, game_version::WARLOCK).is_none());
         create.flags = char_flags::EXPANSION;
         create.character_class = 8;
-        assert!(create_request(&create).is_none());
+        assert!(create_request(&create, game_version::WARLOCK).is_none());
     }
 
     fn inspection() -> Value {
@@ -345,12 +392,16 @@ mod tests {
             character_class: 7,
             flags: char_flags::EXPANSION | char_flags::HARDCORE,
         };
-        assert_eq!(starter_image(&create, image.clone()).as_ref(), Some(&image));
+        assert_eq!(
+            starter_image(&create, game_version::WARLOCK, image.clone()).as_ref(),
+            Some(&image)
+        );
+        assert!(starter_image(&create, game_version::EXPANSION, image.clone()).is_none());
         create.name.pop();
-        assert!(starter_image(&create, image.clone()).is_none());
+        assert!(starter_image(&create, game_version::WARLOCK, image.clone()).is_none());
         create.name.push('r');
         create.flags |= char_flags::LADDER;
-        assert!(starter_image(&create, image.clone()).is_none());
+        assert!(starter_image(&create, game_version::WARLOCK, image.clone()).is_none());
         image[12] ^= 1;
         assert!(native_header(&image).is_none());
         assert!(native_header(&blank[..403]).is_none());
@@ -398,7 +449,8 @@ mod tests {
         }
         for (field, invalid) in [
             ("version", json!(104)),
-            ("edition", json!(2)),
+            ("edition", json!(4)),
+            ("edition", json!(2)), // class 7 (Warlock) is invalid in edition 2
             ("class", json!(256)),
             ("level", json!(-1)),
             ("flags", json!(0x120)),

@@ -62,6 +62,40 @@ impl Store {
             connection: None,
         }
     }
+
+    /// Read the server-verified `bnet-crypt-vm` entitlement bitmask stored for `account`, if any.
+    pub(super) fn account_entitlements(&mut self, account: &str) -> io::Result<Option<u32>> {
+        let mut key = Vec::with_capacity(b"realmd:entitlements:".len() + account.len());
+        key.extend_from_slice(b"realmd:entitlements:");
+        key.extend(account.bytes().map(|b| b.to_ascii_lowercase()));
+        match self.command(&[b"GET", &key], |reader| read_bulk(reader, 32))? {
+            BulkReply::Bytes(bytes) => {
+                let text = std::str::from_utf8(&bytes).map_err(|_| invalid_response())?;
+                text.parse::<u32>()
+                    .map(Some)
+                    .map_err(|_| invalid_response())
+            }
+            BulkReply::Nil => Ok(None),
+            BulkReply::Oversized => {
+                self.connection = None;
+                Err(invalid_response())
+            }
+        }
+    }
+
+    /// Record a server-verified entitlement bitmask for `account` (used in tests and gateway tools).
+    #[cfg(test)]
+    pub(super) fn set_account_entitlements(
+        &mut self,
+        account: &str,
+        entitlements: u32,
+    ) -> io::Result<()> {
+        let mut key = Vec::with_capacity(b"realmd:entitlements:".len() + account.len());
+        key.extend_from_slice(b"realmd:entitlements:");
+        key.extend(account.bytes().map(|b| b.to_ascii_lowercase()));
+        let value = entitlements.to_string();
+        self.command(&[b"SET", &key, value.as_bytes()], read_ok)
+    }
 }
 
 // Gateway tests use a second store connection to exercise the game host's side of Redis.
